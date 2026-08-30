@@ -1,0 +1,5 @@
+Python: 3.10.19 (main, Oct 21 2025, 16:43:05) [GCC 11.2.0]
+PyTorch: 2.3.1
+PyTorch CUDA: 12.1
+CUDA available: True
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU

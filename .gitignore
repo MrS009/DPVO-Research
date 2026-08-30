@@ -174,6 +174,10 @@ thirdparty/*
 /datasets/UZH_FPV.backup_*/
 
 # Experiment outputs
-/experiments/
 /saved_trajectories/
 /trajectory_plots/
+
+# Keep research experiment directory and logs
+!/experiments/
+!/experiments/**/
+!/experiments/**/*.log

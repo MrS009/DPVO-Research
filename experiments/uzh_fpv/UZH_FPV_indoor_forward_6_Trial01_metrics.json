@@ -1,0 +1,25 @@
+{
+  "trial": 1,
+  "seed": 1234,
+  "input_frames": 1004,
+  "output_poses": 1004,
+  "elapsed_seconds": 83.51873907299978,
+  "fps": 12.021254285489764,
+  "timestamp_shift_seconds": 0.005532805640108713,
+  "gt_camera_frame": {
+    "associated_poses": 1004,
+    "ate_rmse_m": 0.6622547763137758,
+    "ate_median_m": 0.49467290740445563,
+    "ate_max_m": 1.8501968863238534,
+    "rpe_translation_1frame_rmse_m": 0.03412722808574213,
+    "rpe_rotation_1frame_rmse_deg": 0.5394429692008679
+  },
+  "gt_imu_origin_diagnostic": {
+    "associated_poses": 1004,
+    "ate_rmse_m": 0.6659299449640115,
+    "ate_median_m": 0.4975631526243821,
+    "ate_max_m": 1.8650091719836124,
+    "rpe_translation_1frame_rmse_m": 0.03245240617295227,
+    "rpe_rotation_1frame_rmse_deg": 0.5305414273335095
+  }
+}

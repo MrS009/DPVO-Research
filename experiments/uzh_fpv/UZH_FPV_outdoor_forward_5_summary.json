@@ -1,0 +1,44 @@
+{
+  "name": "UZH_FPV_outdoor_forward_5",
+  "dataset": "/home/s/myresearch/DPVO/datasets/UZH_FPV/outdoor_forward_5_davis",
+  "calibration": "/home/s/myresearch/DPVO/datasets/UZH_FPV/calibration/outdoor_forward_calib_davis/camchain-imucam-..outdoor_forward_calib_davis_imu.yaml",
+  "selected_frames": 907,
+  "selected_first_frame_id": 2371,
+  "selected_last_frame_id": 3277,
+  "stride": 1,
+  "trials_requested": 1,
+  "successful_trials": 1,
+  "failed_trials": 0,
+  "failures": [],
+  "trials": [
+    {
+      "trial": 1,
+      "seed": 1234,
+      "input_frames": 907,
+      "output_poses": 907,
+      "elapsed_seconds": 87.60664400199948,
+      "fps": 10.353096050332656,
+      "timestamp_shift_seconds": 0.005808240975061038,
+      "gt_camera_frame": {
+        "associated_poses": 907,
+        "ate_rmse_m": 0.483951884469487,
+        "ate_median_m": 0.4126441534039678,
+        "ate_max_m": 0.9671855887140188,
+        "rpe_translation_1frame_rmse_m": 0.015152482351268927,
+        "rpe_rotation_1frame_rmse_deg": 0.10393249317149375
+      },
+      "gt_imu_origin_diagnostic": {
+        "associated_poses": 907,
+        "ate_rmse_m": 0.4960536911383776,
+        "ate_median_m": 0.4278400114997678,
+        "ate_max_m": 0.9818602643306961,
+        "rpe_translation_1frame_rmse_m": 0.013937448362706514,
+        "rpe_rotation_1frame_rmse_deg": 0.1034674223663162
+      }
+    }
+  ],
+  "ate_rmse_m_median": 0.483951884469487,
+  "ate_rmse_m_mean": 0.483951884469487,
+  "ate_rmse_m_min": 0.483951884469487,
+  "ate_rmse_m_max": 0.483951884469487
+}
