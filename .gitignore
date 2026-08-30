@@ -1,4 +1,4 @@
-a# Byte-compiled / optimized / DLL files
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
 *$py.class
@@ -161,3 +161,19 @@ datasets/TartanAir.pickle
 datasets/TartanAir
 TartanAirResults
 thirdparty/*
+
+
+
+# ============================================================
+# My DPVO research data and experiment outputs
+# ============================================================
+
+# Large datasets
+/datasets/EUROC/
+/datasets/UZH_FPV
+/datasets/UZH_FPV.backup_*/
+
+# Experiment outputs
+/experiments/
+/saved_trajectories/
+/trajectory_plots/
