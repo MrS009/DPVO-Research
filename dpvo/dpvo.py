@@ -423,11 +423,21 @@ class DPVO:
                 tvec_qvec = self.poses[self.n-1]
                 self.pg.poses_[self.n] = tvec_qvec
 
-        # TODO better depth initialization
-        patches[:,:,2] = torch.rand_like(patches[:,:,2,0,0,None,None])
+        # EXP: fixed depth initialization
+        # Consume the same random numbers as the original implementation
+        # so that the RNG sequence used by RANDOM patch sampling is preserved.
+        _random_depth = torch.rand_like(
+            patches[:,:,2,0,0,None,None]
+        )
+
+        # Original initialization is Uniform[0, 1), whose mean is 0.5.
+        # Replace the random value by a fixed value for this ablation.
+        patches[:,:,2] = 0.5
+
         if self.is_initialized:
             s = torch.median(self.pg.patches_[self.n-3:self.n,:,2])
-            patches[:,:,2] = s
+            patches[:,:,2] = s      
+
 
         self.pg.patches_[self.n] = patches
 
