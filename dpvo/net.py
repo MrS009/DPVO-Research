@@ -99,6 +99,14 @@ class Patchifier(nn.Module):
         self.fnet = BasicEncoder4(output_dim=128, norm_fn='instance')
         self.inet = BasicEncoder4(output_dim=DIM, norm_fn='none')
 
+        # EXP: independent RNG used only for fixed patch sampling
+        # Every Python process starts from exactly the same patch RNG state.
+        self.fixed_patch_seed = 0
+        self.fixed_patch_generator = torch.Generator(device="cuda")
+        self.fixed_patch_generator.manual_seed(self.fixed_patch_seed)
+        self.fixed_patch_debug_printed = False
+
+
     def __image_gradient(self, images):
         gray = ((images + 0.5) * (255.0 / 2)).sum(dim=2)
         dx = gray[...,:-1,1:] - gray[...,:-1,:-1]
@@ -129,11 +137,66 @@ class Patchifier(nn.Module):
             y = torch.gather(y, 1, ix[:, -patches_per_image:])
 
         elif centroid_sel_strat == 'RANDOM':
-            x = torch.randint(1, w-1, size=[n, patches_per_image], device="cuda")
-            y = torch.randint(1, h-1, size=[n, patches_per_image], device="cuda")
+            x = torch.randint(
+                1, w-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+            y = torch.randint(
+                1, h-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+
+        elif centroid_sel_strat == 'FIXED_RANDOM':
+
+            # ---------------------------------------------------------
+            # EXP: fixed patch realization
+            #
+            # 1. Consume exactly the same number of draws from the
+            #    original/global RNG as the RANDOM baseline.
+            #    The values are discarded.
+            #
+            # 2. Actual patch coordinates come from an independent
+            #    generator whose seed is always fixed to 0.
+            #
+            # Therefore:
+            #   patch locations = same across runs/global seeds
+            #   global RNG state = kept comparable with baseline
+            # ---------------------------------------------------------
+
+            _dummy_x = torch.randint(
+                1, w-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+            _dummy_y = torch.randint(
+                1, h-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+
+            x = torch.randint(
+                1, w-1,
+                size=[n, patches_per_image],
+                device="cuda",
+                generator=self.fixed_patch_generator
+            )
+            y = torch.randint(
+                1, h-1,
+                size=[n, patches_per_image],
+                device="cuda",
+                generator=self.fixed_patch_generator
+            )
+            if not self.fixed_patch_debug_printed:
+                print("FIXED_RANDOM first x:", x[0, :10].cpu().tolist())
+                print("FIXED_RANDOM first y:", y[0, :10].cpu().tolist())
+                self.fixed_patch_debug_printed = True
 
         else:
-            raise NotImplementedError(f"Patch centroid selection not implemented: {centroid_sel_strat}")
+            raise NotImplementedError(
+                f"Patch centroid selection not implemented: {centroid_sel_strat}"
+            )
 
         coords = torch.stack([x, y], dim=-1).float()
         imap = altcorr.patchify(imap[0], coords, 0).view(b, -1, DIM, 1, 1)
