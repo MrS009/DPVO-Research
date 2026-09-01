@@ -30,8 +30,16 @@ def show_image(image, t=0):
     cv2.waitKey(t)
 
 @torch.no_grad()
-def run(cfg, network, imagedir, calib, stride=1, viz=False, show_img=False):
-
+def run(
+    cfg,
+    network,
+    imagedir,
+    calib,
+    stride=1,
+    viz=False,
+    show_img=False,
+    patch_seed=0
+):
     slam = None
 
     queue = Queue(maxsize=8)
@@ -49,8 +57,17 @@ def run(cfg, network, imagedir, calib, stride=1, viz=False, show_img=False):
             show_image(image, 1)
 
         if slam is None:
-            slam = DPVO(cfg, network, ht=image.shape[1], wd=image.shape[2], viz=viz)
+            slam = DPVO(
+                cfg,
+                network,
+                ht=image.shape[1],
+                wd=image.shape[2],
+                viz=viz
+            )
 
+            if cfg.CENTROID_SEL_STRAT == "FIXED_RANDOM":
+                slam.network.patchify.set_fixed_patch_seed(patch_seed)
+        
         with Timer("SLAM", enabled=False):
             slam(t, image, intrinsics)
 
@@ -75,11 +92,18 @@ if __name__ == '__main__':
     parser.add_argument('--save_trajectory', action="store_true")
 #    
     parser.add_argument(
-    '--seed',
-    type=int,
-    default=None,
-    help='Explicit random seed for reproducibility'
+        '--seed',
+        type=int,
+        default=None,
+        help='Explicit random seed for reproducibility'
     )
+    parser.add_argument(
+        '--patch_seed',
+        type=int,
+        default=0,
+        help='Seed used only for FIXED_RANDOM patch sampling'
+    )
+
 #    
     args = parser.parse_args()
 
@@ -99,6 +123,9 @@ if __name__ == '__main__':
         print(f"Random seed: {args.seed}")
     else:
         print("Random seed: NOT FIXED")
+
+    print(f"Patch seed: {args.patch_seed}")
+
 #
 
 
@@ -129,7 +156,16 @@ if __name__ == '__main__':
             #np.random.seed(1234)
             
             
-            traj_est, timestamps = run(cfg, args.network, imagedir, "calib/euroc.txt", args.stride, args.viz, args.show_img)
+            traj_est, timestamps = run(
+                cfg,
+                args.network,
+                imagedir,
+                "calib/euroc.txt",
+                args.stride,
+                args.viz,
+                args.show_img,
+                args.patch_seed
+            )
 
             images_list = sorted(glob.glob(os.path.join(imagedir, "*.png")))[::args.stride]
             tstamps = [float(x.split('/')[-1][:-4]) for x in images_list]
@@ -149,6 +185,7 @@ if __name__ == '__main__':
             print(
                 f"Trial {i+1}: "
                 f"seed={args.seed}, "
+                f"patch_seed={args.patch_seed}, "
                 f"ATE={ate_score:.9f} m"
             )
 #
@@ -164,9 +201,10 @@ if __name__ == '__main__':
                 #file_interface.write_tum_trajectory_file(f"saved_trajectories/Euroc_{scene}_Trial{i+1:02d}.txt", traj_est)
 #
                 seed_tag = f"seed{args.seed}" if args.seed is not None else "noseed"
+                patch_tag = f"patchseed{args.patch_seed}"
 
                 file_interface.write_tum_trajectory_file(
-                    f"saved_trajectories/Euroc_{scene}_{seed_tag}_Trial{i+1:02d}.txt",
+                    f"saved_trajectories/Euroc_{scene}_{seed_tag}_{patch_tag}_Trial{i+1:02d}.txt",
                     traj_est
                 )
 #

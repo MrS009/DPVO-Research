@@ -107,6 +107,13 @@ class Patchifier(nn.Module):
         self.fixed_patch_debug_printed = False
 
 
+    def set_fixed_patch_seed(self, seed):
+        """Set the RNG seed used only for FIXED_RANDOM patch sampling."""
+        self.fixed_patch_seed = int(seed)
+        self.fixed_patch_generator.manual_seed(self.fixed_patch_seed)
+        self.fixed_patch_debug_printed = False
+
+
     def __image_gradient(self, images):
         gray = ((images + 0.5) * (255.0 / 2)).sum(dim=2)
         dx = gray[...,:-1,1:] - gray[...,:-1,:-1]
@@ -189,6 +196,7 @@ class Patchifier(nn.Module):
                 generator=self.fixed_patch_generator
             )
             if not self.fixed_patch_debug_printed:
+                print(f"FIXED_RANDOM patch_seed: {self.fixed_patch_seed}")
                 print("FIXED_RANDOM first x:", x[0, :10].cpu().tolist())
                 print("FIXED_RANDOM first y:", y[0, :10].cpu().tolist())
                 self.fixed_patch_debug_printed = True
