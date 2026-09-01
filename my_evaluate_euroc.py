@@ -1,5 +1,6 @@
 import glob
 import os
+import subprocess
 from multiprocessing import Process, Queue
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from evo.tools import file_interface
 from dpvo.config import cfg
 from dpvo.dpvo import DPVO
 from dpvo.plot_utils import plot_trajectory
+from dpvo.research_logger import PatchTraceLogger
 from dpvo.stream import image_stream
 from dpvo.utils import Timer
 
@@ -38,7 +40,8 @@ def run(
     stride=1,
     viz=False,
     show_img=False,
-    patch_seed=0
+    patch_seed=0,
+    trace_logger=None,
 ):
     slam = None
 
@@ -62,8 +65,20 @@ def run(
                 network,
                 ht=image.shape[1],
                 wd=image.shape[2],
-                viz=viz
+                viz=viz,
+                trace_logger=trace_logger,
             )
+
+            if trace_logger is not None:
+                trace_logger.update_metadata(
+                    {
+                        "image_height": int(image.shape[1]),
+                        "image_width": int(image.shape[2]),
+                        "feature_scale": int(slam.RES),
+                        "feature_height": int(image.shape[1] // slam.RES),
+                        "feature_width": int(image.shape[2] // slam.RES),
+                    }
+                )
 
             if cfg.CENTROID_SEL_STRAT == "FIXED_RANDOM":
                 slam.network.patchify.set_fixed_patch_seed(patch_seed)
@@ -103,6 +118,18 @@ if __name__ == '__main__':
         default=0,
         help='Seed used only for FIXED_RANDOM patch sampling'
     )
+    parser.add_argument(
+        '--trace_dir',
+        type=str,
+        default=None,
+        help='Root directory for optional per-frame patch traces'
+    )
+    parser.add_argument(
+        '--run_id',
+        type=str,
+        default=None,
+        help='Unique trace/run identifier; required with --trace_dir'
+    )
 
 #    
     args = parser.parse_args()
@@ -113,6 +140,12 @@ if __name__ == '__main__':
             "Seed experiment requires --trials 1. "
             "Run each seed in a separate Python process."
         )
+
+    if args.trace_dir is not None and args.trials != 1:
+        raise ValueError("Patch tracing requires --trials 1")
+
+    if (args.trace_dir is None) != (args.run_id is None):
+        raise ValueError("Use --trace_dir and --run_id together")
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -148,6 +181,38 @@ if __name__ == '__main__':
         imagedir = os.path.join(args.eurocdir, scene, "mav0/cam0/data")
         groundtruth = "datasets/euroc_groundtruth/{}.txt".format(scene) 
 
+        trace_logger = None
+        if args.trace_dir is not None:
+            try:
+                git_commit = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=Path(__file__).resolve().parent,
+                    text=True,
+                ).strip()
+            except (OSError, subprocess.CalledProcessError):
+                git_commit = None
+
+            trace_logger = PatchTraceLogger(
+                args.trace_dir,
+                args.run_id,
+                metadata={
+                    "scene": scene,
+                    "image_directory": str(Path(imagedir).resolve()),
+                    "groundtruth_file": str(Path(groundtruth).resolve()),
+                    "network": str(Path(args.network).resolve()),
+                    "config_file": str(Path(args.config).resolve()),
+                    "config_dump": str(cfg),
+                    "git_commit": git_commit,
+                    "global_seed": args.seed,
+                    "patch_seed": args.patch_seed,
+                    "stride": args.stride,
+                    "backend_thresh": args.backend_thresh,
+                    "centroid_selection_strategy": cfg.CENTROID_SEL_STRAT,
+                    "mixed_precision": bool(cfg.MIXED_PRECISION),
+                    "patches_per_frame": int(cfg.PATCHES_PER_FRAME),
+                },
+            )
+
         scene_results = []
         for i in range(args.trials):
 
@@ -164,7 +229,8 @@ if __name__ == '__main__':
                 args.stride,
                 args.viz,
                 args.show_img,
-                args.patch_seed
+                args.patch_seed,
+                trace_logger,
             )
 
             images_list = sorted(glob.glob(os.path.join(imagedir, "*.png")))[::args.stride]
@@ -181,6 +247,15 @@ if __name__ == '__main__':
             result = main_ape.ape(traj_ref, traj_est, est_name='traj', 
                 pose_relation=PoseRelation.translation_part, align=True, correct_scale=True)
             ate_score = result.stats["rmse"]
+
+            if trace_logger is not None:
+                trace_logger.finalize(
+                    {
+                        "ate_rmse_m": float(ate_score),
+                        "num_estimated_poses": int(traj_est.num_poses),
+                    }
+                )
+                print(f"Patch trace saved to: {trace_logger.run_dir}")
 #
             print(
                 f"Trial {i+1}: "
@@ -202,9 +277,10 @@ if __name__ == '__main__':
 #
                 seed_tag = f"seed{args.seed}" if args.seed is not None else "noseed"
                 patch_tag = f"patchseed{args.patch_seed}"
+                run_tag = f"_{args.run_id}" if args.run_id is not None else ""
 
                 file_interface.write_tum_trajectory_file(
-                    f"saved_trajectories/Euroc_{scene}_{seed_tag}_{patch_tag}_Trial{i+1:02d}.txt",
+                    f"saved_trajectories/Euroc_{scene}_{seed_tag}_{patch_tag}{run_tag}_Trial{i+1:02d}.txt",
                     traj_est
                 )
 #

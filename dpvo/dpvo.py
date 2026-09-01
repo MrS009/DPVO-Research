@@ -19,8 +19,9 @@ Id = SE3.Identity(1, device="cuda")
 
 class DPVO:
 
-    def __init__(self, cfg, network, ht=480, wd=640, viz=False):
+    def __init__(self, cfg, network, ht=480, wd=640, viz=False, trace_logger=None):
         self.cfg = cfg
+        self.trace_logger = trace_logger
         self.load_weights(network)
         self.is_initialized = False
         self.enable_timing = False
@@ -268,11 +269,17 @@ class DPVO:
         i = self.n - self.cfg.KEYFRAME_INDEX - 1
         j = self.n - self.cfg.KEYFRAME_INDEX + 1
         m = self.motionmag(i, j) + self.motionmag(j, i)
- 
-        if m / 2 < self.cfg.KEYFRAME_THRESH:
-            k = self.n - self.cfg.KEYFRAME_INDEX
+        motion = m / 2
+        candidate_k = self.n - self.cfg.KEYFRAME_INDEX
+        candidate_input_frame = int(self.pg.tstamps_[candidate_k])
+        graph_n_before = self.n
+        removed = False
+
+        if motion < self.cfg.KEYFRAME_THRESH:
+            k = candidate_k
             t0 = self.pg.tstamps_[k-1]
             t1 = self.pg.tstamps_[k]
+            removed = True
 
             dP = SE3(self.pg.poses_[k]) * SE3(self.pg.poses_[k-1]).inv()
             self.pg.delta[t1] = (t0, dP)
@@ -308,6 +315,19 @@ class DPVO:
             lc_edges = ((self.pg.jj - self.pg.ii) > 30) & (self.pg.jj > (self.n - self.cfg.OPTIMIZATION_WINDOW))
             to_remove = to_remove & ~lc_edges
         self.remove_factors(to_remove, store=True)
+
+        if self.trace_logger is not None:
+            self.trace_logger.record_keyframe_decision(
+                input_frame_id=int(self.counter - 1),
+                graph_n_before=int(graph_n_before),
+                graph_n_after=int(self.n),
+                candidate_graph_index=int(candidate_k),
+                candidate_input_frame=candidate_input_frame,
+                motion=float(motion),
+                threshold=float(self.cfg.KEYFRAME_THRESH),
+                removed=removed,
+                active_edges_after=int(self.pg.ii.numel()),
+            )
 
     def __run_global_BA(self):
         """ Global bundle adjustment
@@ -424,10 +444,25 @@ class DPVO:
                 self.pg.poses_[self.n] = tvec_qvec
 
         # TODO better depth initialization
-        patches[:,:,2] = torch.rand_like(patches[:,:,2,0,0,None,None])
+        random_depth_draw = torch.rand_like(patches[:,:,2,0,0,None,None])
+        patches[:,:,2] = random_depth_draw
         if self.is_initialized:
             s = torch.median(self.pg.patches_[self.n-3:self.n,:,2])
             patches[:,:,2] = s
+
+        trace_record_index = None
+        if self.trace_logger is not None:
+            patch_center = self.P // 2
+            trace_record_index = self.trace_logger.record_patch_frame(
+                frame_id=int(self.counter),
+                timestamp=float(tstamp),
+                graph_n_before=int(self.n),
+                initialized_before=bool(self.is_initialized),
+                coords_feature=patches[0, :, :2, patch_center, patch_center],
+                random_depth_draw=random_depth_draw[0, :, 0, 0],
+                assigned_depth=patches[0, :, 2, patch_center, patch_center],
+                feature_scale=float(self.RES),
+            )
 
         self.pg.patches_[self.n] = patches
 
@@ -437,10 +472,23 @@ class DPVO:
         self.fmap1_[:, self.n % self.mem] = F.avg_pool2d(fmap[0], 1, 1)
         self.fmap2_[:, self.n % self.mem] = F.avg_pool2d(fmap[0], 4, 4)
 
-        self.counter += 1        
+        self.counter += 1
+        motion_probe_value = None
         if self.n > 0 and not self.is_initialized:
-            if self.motion_probe() < 2.0:
+            motion_probe_value = float(self.motion_probe())
+            if motion_probe_value < 2.0:
                 self.pg.delta[self.counter - 1] = (self.counter - 2, Id[0])
+                if self.trace_logger is not None:
+                    latest_pose = self.pg.poses_[self.n - 1] if self.n > 0 else None
+                    self.trace_logger.mark_frame_result(
+                        trace_record_index,
+                        accepted=False,
+                        motion_probe=motion_probe_value,
+                        graph_n_after=int(self.n),
+                        graph_m_after=int(self.m),
+                        active_edges_after=int(self.pg.ii.numel()),
+                        latest_pose=latest_pose,
+                    )
                 return
 
         self.n += 1
@@ -471,3 +519,15 @@ class DPVO:
         if self.cfg.CLASSIC_LOOP_CLOSURE:
             self.long_term_lc.attempt_loop_closure(self.n)
             self.long_term_lc.lc_callback()
+
+        if self.trace_logger is not None:
+            latest_pose = self.pg.poses_[self.n - 1] if self.n > 0 else None
+            self.trace_logger.mark_frame_result(
+                trace_record_index,
+                accepted=True,
+                motion_probe=motion_probe_value,
+                graph_n_after=int(self.n),
+                graph_m_after=int(self.m),
+                active_edges_after=int(self.pg.ii.numel()),
+                latest_pose=latest_pose,
+            )
