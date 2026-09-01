@@ -106,12 +106,49 @@ class Patchifier(nn.Module):
         self.fixed_patch_generator.manual_seed(self.fixed_patch_seed)
         self.fixed_patch_debug_printed = False
 
+        # EXP: two independently advancing RNG streams for the causal
+        # initialization-patch swap experiment. Both streams are advanced on
+        # every input frame; only the selected stream supplies coordinates.
+        # This preserves alignment with the corresponding pure FIXED_RANDOM
+        # run before and after the switch frame.
+        self.hybrid_init_patch_seed = 0
+        self.hybrid_post_patch_seed = 0
+        self.hybrid_patch_switch_frame = 0
+        self.hybrid_patch_frame_index = 0
+        self.hybrid_init_patch_generator = torch.Generator(device="cuda")
+        self.hybrid_post_patch_generator = torch.Generator(device="cuda")
+        self.hybrid_init_patch_generator.manual_seed(self.hybrid_init_patch_seed)
+        self.hybrid_post_patch_generator.manual_seed(self.hybrid_post_patch_seed)
+        self.hybrid_patch_debug_printed = False
+        self.hybrid_switch_debug_printed = False
+
 
     def set_fixed_patch_seed(self, seed):
         """Set the RNG seed used only for FIXED_RANDOM patch sampling."""
         self.fixed_patch_seed = int(seed)
         self.fixed_patch_generator.manual_seed(self.fixed_patch_seed)
         self.fixed_patch_debug_printed = False
+
+
+    def set_hybrid_patch_seeds(self, init_seed, post_seed, switch_frame):
+        """Configure aligned pre/post RNG streams for HYBRID_FIXED_RANDOM.
+
+        Frames with an input index smaller than ``switch_frame`` use the
+        initialization stream. Frames at or after ``switch_frame`` use the
+        post-initialization stream. Both streams advance on every frame.
+        """
+        switch_frame = int(switch_frame)
+        if switch_frame < 0:
+            raise ValueError("switch_frame must be non-negative")
+
+        self.hybrid_init_patch_seed = int(init_seed)
+        self.hybrid_post_patch_seed = int(post_seed)
+        self.hybrid_patch_switch_frame = switch_frame
+        self.hybrid_patch_frame_index = 0
+        self.hybrid_init_patch_generator.manual_seed(self.hybrid_init_patch_seed)
+        self.hybrid_post_patch_generator.manual_seed(self.hybrid_post_patch_seed)
+        self.hybrid_patch_debug_printed = False
+        self.hybrid_switch_debug_printed = False
 
 
     def __image_gradient(self, images):
@@ -165,7 +202,7 @@ class Patchifier(nn.Module):
             #    The values are discarded.
             #
             # 2. Actual patch coordinates come from an independent
-            #    generator whose seed is always fixed to 0.
+            #    generator controlled by patch_seed.
             #
             # Therefore:
             #   patch locations = same across runs/global seeds
@@ -200,6 +237,103 @@ class Patchifier(nn.Module):
                 print("FIXED_RANDOM first x:", x[0, :10].cpu().tolist())
                 print("FIXED_RANDOM first y:", y[0, :10].cpu().tolist())
                 self.fixed_patch_debug_printed = True
+
+        elif centroid_sel_strat == 'HYBRID_FIXED_RANDOM':
+            if n != 1:
+                raise ValueError(
+                    "HYBRID_FIXED_RANDOM expects one input image per Patchifier call"
+                )
+
+            # Keep the global CUDA RNG progression identical to RANDOM and
+            # FIXED_RANDOM. These coordinates are intentionally discarded.
+            _dummy_x = torch.randint(
+                1, w-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+            _dummy_y = torch.randint(
+                1, h-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+
+            # Advance both independent streams on every frame. Restarting the
+            # post stream at the switch would incorrectly use its frame-0
+            # coordinates instead of its coordinates for the switch frame.
+            x_init = torch.randint(
+                1, w-1,
+                size=[n, patches_per_image],
+                device="cuda",
+                generator=self.hybrid_init_patch_generator
+            )
+            y_init = torch.randint(
+                1, h-1,
+                size=[n, patches_per_image],
+                device="cuda",
+                generator=self.hybrid_init_patch_generator
+            )
+            x_post = torch.randint(
+                1, w-1,
+                size=[n, patches_per_image],
+                device="cuda",
+                generator=self.hybrid_post_patch_generator
+            )
+            y_post = torch.randint(
+                1, h-1,
+                size=[n, patches_per_image],
+                device="cuda",
+                generator=self.hybrid_post_patch_generator
+            )
+
+            frame_index = self.hybrid_patch_frame_index
+            use_init_stream = frame_index < self.hybrid_patch_switch_frame
+            if use_init_stream:
+                x, y = x_init, y_init
+                selected_seed = self.hybrid_init_patch_seed
+            else:
+                x, y = x_post, y_post
+                selected_seed = self.hybrid_post_patch_seed
+
+            if not self.hybrid_patch_debug_printed:
+                print(
+                    "HYBRID_FIXED_RANDOM "
+                    f"init_seed={self.hybrid_init_patch_seed}, "
+                    f"post_seed={self.hybrid_post_patch_seed}, "
+                    f"switch_frame={self.hybrid_patch_switch_frame}"
+                )
+                print(
+                    f"HYBRID_FIXED_RANDOM frame {frame_index} "
+                    f"selected patch_seed: {selected_seed}"
+                )
+                print(
+                    "HYBRID_FIXED_RANDOM first x:",
+                    x[0, :10].cpu().tolist()
+                )
+                print(
+                    "HYBRID_FIXED_RANDOM first y:",
+                    y[0, :10].cpu().tolist()
+                )
+                self.hybrid_patch_debug_printed = True
+
+            if (
+                frame_index == self.hybrid_patch_switch_frame
+                and not self.hybrid_switch_debug_printed
+            ):
+                print(
+                    f"HYBRID_FIXED_RANDOM switched to patch_seed "
+                    f"{self.hybrid_post_patch_seed} at frame {frame_index}"
+                )
+                print(
+                    "HYBRID_FIXED_RANDOM switch x:",
+                    x[0, :10].cpu().tolist()
+                )
+                print(
+                    "HYBRID_FIXED_RANDOM switch y:",
+                    y[0, :10].cpu().tolist()
+                )
+                self.hybrid_switch_debug_printed = True
+
+            self.hybrid_patch_frame_index += 1
 
         else:
             raise NotImplementedError(
@@ -341,4 +475,3 @@ class VONet(nn.Module):
             traj.append((valid, coords, coords_gt, Gs[:,:n], Ps[:,:n], kl))
 
         return traj
-

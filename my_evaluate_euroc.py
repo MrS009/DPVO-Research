@@ -41,6 +41,9 @@ def run(
     viz=False,
     show_img=False,
     patch_seed=0,
+    init_patch_seed=None,
+    post_patch_seed=None,
+    patch_switch_frame=65,
     trace_logger=None,
 ):
     slam = None
@@ -82,6 +85,12 @@ def run(
 
             if cfg.CENTROID_SEL_STRAT == "FIXED_RANDOM":
                 slam.network.patchify.set_fixed_patch_seed(patch_seed)
+            elif cfg.CENTROID_SEL_STRAT == "HYBRID_FIXED_RANDOM":
+                slam.network.patchify.set_hybrid_patch_seeds(
+                    init_patch_seed,
+                    post_patch_seed,
+                    patch_switch_frame,
+                )
         
         with Timer("SLAM", enabled=False):
             slam(t, image, intrinsics)
@@ -117,6 +126,24 @@ if __name__ == '__main__':
         type=int,
         default=0,
         help='Seed used only for FIXED_RANDOM patch sampling'
+    )
+    parser.add_argument(
+        '--init_patch_seed',
+        type=int,
+        default=None,
+        help='Patch seed for input frames before --patch_switch_frame'
+    )
+    parser.add_argument(
+        '--post_patch_seed',
+        type=int,
+        default=None,
+        help='Patch seed for input frames at/after --patch_switch_frame'
+    )
+    parser.add_argument(
+        '--patch_switch_frame',
+        type=int,
+        default=65,
+        help='DPVO input-frame index where HYBRID_FIXED_RANDOM switches streams'
     )
     parser.add_argument(
         '--trace_dir',
@@ -157,15 +184,42 @@ if __name__ == '__main__':
     else:
         print("Random seed: NOT FIXED")
 
-    print(f"Patch seed: {args.patch_seed}")
-
-#
-
-
-
     cfg.merge_from_file(args.config)
     cfg.BACKEND_THRESH = args.backend_thresh
     cfg.merge_from_list(args.opts)
+
+    is_hybrid_patch_run = cfg.CENTROID_SEL_STRAT == "HYBRID_FIXED_RANDOM"
+    hybrid_values = (args.init_patch_seed, args.post_patch_seed)
+    if is_hybrid_patch_run:
+        if any(value is None for value in hybrid_values):
+            raise ValueError(
+                "HYBRID_FIXED_RANDOM requires --init_patch_seed and "
+                "--post_patch_seed"
+            )
+        if args.patch_switch_frame < 0:
+            raise ValueError("--patch_switch_frame must be non-negative")
+        print(f"Initialization patch seed: {args.init_patch_seed}")
+        print(f"Post-initialization patch seed: {args.post_patch_seed}")
+        print(f"Patch switch frame: {args.patch_switch_frame}")
+        patch_label = (
+            f"init_patch_seed={args.init_patch_seed}, "
+            f"post_patch_seed={args.post_patch_seed}, "
+            f"switch_frame={args.patch_switch_frame}"
+        )
+        patch_tag = (
+            f"initpatch{args.init_patch_seed}_"
+            f"postpatch{args.post_patch_seed}_"
+            f"switch{args.patch_switch_frame}"
+        )
+    else:
+        if any(value is not None for value in hybrid_values):
+            raise ValueError(
+                "--init_patch_seed/--post_patch_seed are only valid with "
+                "CENTROID_SEL_STRAT HYBRID_FIXED_RANDOM"
+            )
+        print(f"Patch seed: {args.patch_seed}")
+        patch_label = f"patch_seed={args.patch_seed}"
+        patch_tag = f"patchseed{args.patch_seed}"
 
     print("\nRunning with config...")
     print(cfg, "\n")
@@ -204,7 +258,14 @@ if __name__ == '__main__':
                     "config_dump": str(cfg),
                     "git_commit": git_commit,
                     "global_seed": args.seed,
-                    "patch_seed": args.patch_seed,
+                    "patch_seed": (
+                        None if is_hybrid_patch_run else args.patch_seed
+                    ),
+                    "init_patch_seed": args.init_patch_seed,
+                    "post_patch_seed": args.post_patch_seed,
+                    "patch_switch_frame": (
+                        args.patch_switch_frame if is_hybrid_patch_run else None
+                    ),
                     "stride": args.stride,
                     "backend_thresh": args.backend_thresh,
                     "centroid_selection_strategy": cfg.CENTROID_SEL_STRAT,
@@ -222,15 +283,18 @@ if __name__ == '__main__':
             
             
             traj_est, timestamps = run(
-                cfg,
-                args.network,
-                imagedir,
-                "calib/euroc.txt",
-                args.stride,
-                args.viz,
-                args.show_img,
-                args.patch_seed,
-                trace_logger,
+                cfg=cfg,
+                network=args.network,
+                imagedir=imagedir,
+                calib="calib/euroc.txt",
+                stride=args.stride,
+                viz=args.viz,
+                show_img=args.show_img,
+                patch_seed=args.patch_seed,
+                init_patch_seed=args.init_patch_seed,
+                post_patch_seed=args.post_patch_seed,
+                patch_switch_frame=args.patch_switch_frame,
+                trace_logger=trace_logger,
             )
 
             images_list = sorted(glob.glob(os.path.join(imagedir, "*.png")))[::args.stride]
@@ -260,7 +324,7 @@ if __name__ == '__main__':
             print(
                 f"Trial {i+1}: "
                 f"seed={args.seed}, "
-                f"patch_seed={args.patch_seed}, "
+                f"{patch_label}, "
                 f"ATE={ate_score:.9f} m"
             )
 #
@@ -276,7 +340,6 @@ if __name__ == '__main__':
                 #file_interface.write_tum_trajectory_file(f"saved_trajectories/Euroc_{scene}_Trial{i+1:02d}.txt", traj_est)
 #
                 seed_tag = f"seed{args.seed}" if args.seed is not None else "noseed"
-                patch_tag = f"patchseed{args.patch_seed}"
                 run_tag = f"_{args.run_id}" if args.run_id is not None else ""
 
                 file_interface.write_tum_trajectory_file(
