@@ -17,7 +17,17 @@ import numpy as np
 import torch
 
 
-TRACE_SCHEMA_VERSION = 1
+TRACE_SCHEMA_VERSION = 2
+
+
+_EDGE_IDENTIFIER_FIELDS = {
+    "ii",
+    "jj",
+    "kk",
+    "source_input_frame",
+    "target_input_frame",
+    "patch_index",
+}
 
 
 def _json_default(value: Any):
@@ -45,6 +55,8 @@ class PatchTraceLogger:
         trace_root: str,
         run_id: str,
         metadata: Optional[Dict[str, Any]] = None,
+        mechanism_trace_start: Optional[int] = None,
+        mechanism_trace_end: Optional[int] = None,
     ):
         if not run_id or not run_id.strip():
             raise ValueError("run_id must be a non-empty string when tracing is enabled")
@@ -61,6 +73,10 @@ class PatchTraceLogger:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.frames = []
         self.events = []
+        self.mechanism_updates = []
+        self.mechanism_trace_start = mechanism_trace_start
+        self.mechanism_trace_end = mechanism_trace_end
+        self._mechanism_edge_fields = None
         self.metadata: Dict[str, Any] = {
             "trace_schema_version": TRACE_SCHEMA_VERSION,
             "run_id": self.run_id,
@@ -69,6 +85,8 @@ class PatchTraceLogger:
             "torch_version": torch.__version__,
             "cuda_version": torch.version.cuda,
             "cudnn_version": torch.backends.cudnn.version(),
+            "mechanism_trace_start": mechanism_trace_start,
+            "mechanism_trace_end": mechanism_trace_end,
         }
 
         if torch.cuda.is_available():
@@ -96,6 +114,106 @@ class PatchTraceLogger:
     @staticmethod
     def _as_float_numpy(tensor: torch.Tensor) -> np.ndarray:
         return tensor.detach().float().cpu().contiguous().numpy()
+
+    @staticmethod
+    def _as_numpy(value: Any) -> np.ndarray:
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().contiguous().numpy()
+        return np.asarray(value)
+
+    @property
+    def mechanism_trace_enabled(self) -> bool:
+        return (
+            self.mechanism_trace_start is not None
+            and self.mechanism_trace_end is not None
+        )
+
+    def should_record_mechanism(self, frame_id: int) -> bool:
+        """Return True for the inclusive mechanism-trace frame window."""
+        return (
+            self.mechanism_trace_enabled
+            and self.mechanism_trace_start <= int(frame_id) <= self.mechanism_trace_end
+        )
+
+    @staticmethod
+    def _summarize_edge_values(name: str, values: np.ndarray) -> Dict[str, float]:
+        """Create fixed-size update summaries from one scalar per-edge field."""
+        if name in _EDGE_IDENTIFIER_FIELDS or values.ndim != 1:
+            return {}
+
+        numeric = values.astype(np.float64, copy=False)
+        finite = numeric[np.isfinite(numeric)]
+        if finite.size == 0:
+            return {
+                f"{name}_mean": np.nan,
+                f"{name}_median": np.nan,
+                f"{name}_q10": np.nan,
+                f"{name}_q90": np.nan,
+            }
+
+        return {
+            f"{name}_mean": float(np.mean(finite)),
+            f"{name}_median": float(np.median(finite)),
+            f"{name}_q10": float(np.quantile(finite, 0.10)),
+            f"{name}_q90": float(np.quantile(finite, 0.90)),
+        }
+
+    def record_mechanism_update(
+        self,
+        *,
+        frame_id: int,
+        graph_n: int,
+        ba_mode: str,
+        ba_failed: bool,
+        edge_data: Dict[str, Any],
+        update_data: Optional[Dict[str, Any]] = None,
+    ):
+        """Record one DPVO update and aligned per-edge diagnostic values."""
+        if not self.should_record_mechanism(frame_id):
+            return
+
+        edge_arrays = {
+            name: self._as_numpy(value) for name, value in edge_data.items()
+        }
+        edge_fields = tuple(sorted(edge_arrays))
+        if self._mechanism_edge_fields is None:
+            self._mechanism_edge_fields = edge_fields
+        elif edge_fields != self._mechanism_edge_fields:
+            raise ValueError(
+                "Mechanism edge fields changed between updates: "
+                f"expected {self._mechanism_edge_fields}, got {edge_fields}"
+            )
+
+        lengths = {name: value.shape[0] for name, value in edge_arrays.items()}
+        if len(set(lengths.values())) != 1:
+            raise ValueError(f"Mechanism edge arrays are not aligned: {lengths}")
+        num_edges = next(iter(lengths.values()), 0)
+
+        metrics: Dict[str, Any] = dict(update_data or {})
+        for name, values in edge_arrays.items():
+            metrics.update(self._summarize_edge_values(name, values))
+
+        for name, value in tuple(metrics.items()):
+            array = self._as_numpy(value)
+            if array.size != 1:
+                raise ValueError(
+                    f"Mechanism update metric {name!r} must be scalar, "
+                    f"got shape {array.shape}"
+                )
+            metrics[name] = array.reshape(-1)[0].item()
+
+        self.mechanism_updates.append(
+            {
+                "frame_id": int(frame_id),
+                "update_index": len(self.mechanism_updates),
+                "graph_n": int(graph_n),
+                "num_edges": int(num_edges),
+                "ba_mode": str(ba_mode),
+                "ba_failed": bool(ba_failed),
+                "metrics": metrics,
+                "edges": edge_arrays,
+            }
+        )
 
     def record_patch_frame(
         self,
@@ -217,11 +335,84 @@ class PatchTraceLogger:
                 handle.write(json.dumps(event, ensure_ascii=False, default=_json_default))
                 handle.write("\n")
 
+        if self.mechanism_trace_enabled:
+            self._write_mechanism_trace()
+
         self.metadata.update(
             {
                 "status": "complete",
                 "num_input_frames": len(self.frames),
                 "num_keyframe_decisions": len(self.events),
+                "num_mechanism_updates": len(self.mechanism_updates),
+                "num_mechanism_edges": int(
+                    sum(x["num_edges"] for x in self.mechanism_updates)
+                ),
             }
         )
         self._write_metadata()
+
+    def _write_mechanism_trace(self):
+        """Write fixed-size update rows and concatenated ragged edge rows."""
+        if not self.mechanism_updates:
+            np.savez_compressed(
+                self.run_dir / "mechanism_updates.npz",
+                frame_id=np.empty(0, dtype=np.int64),
+                update_index=np.empty(0, dtype=np.int64),
+                edge_offset=np.zeros(1, dtype=np.int64),
+            )
+            np.savez_compressed(
+                self.run_dir / "mechanism_edges.npz",
+                update_index=np.empty(0, dtype=np.int64),
+            )
+            return
+
+        update_arrays: Dict[str, np.ndarray] = {
+            "frame_id": np.asarray(
+                [x["frame_id"] for x in self.mechanism_updates], dtype=np.int64
+            ),
+            "update_index": np.asarray(
+                [x["update_index"] for x in self.mechanism_updates], dtype=np.int64
+            ),
+            "graph_n": np.asarray(
+                [x["graph_n"] for x in self.mechanism_updates], dtype=np.int64
+            ),
+            "num_edges": np.asarray(
+                [x["num_edges"] for x in self.mechanism_updates], dtype=np.int64
+            ),
+            "ba_mode": np.asarray(
+                [x["ba_mode"] for x in self.mechanism_updates], dtype="U16"
+            ),
+            "ba_failed": np.asarray(
+                [x["ba_failed"] for x in self.mechanism_updates], dtype=np.bool_
+            ),
+        }
+        edge_offset = np.zeros(len(self.mechanism_updates) + 1, dtype=np.int64)
+        edge_offset[1:] = np.cumsum(update_arrays["num_edges"])
+        update_arrays["edge_offset"] = edge_offset
+
+        metric_fields = tuple(sorted(self.mechanism_updates[0]["metrics"]))
+        for record in self.mechanism_updates[1:]:
+            if tuple(sorted(record["metrics"])) != metric_fields:
+                raise ValueError("Mechanism update metric fields changed between updates")
+        for name in metric_fields:
+            update_arrays[name] = np.asarray(
+                [x["metrics"][name] for x in self.mechanism_updates]
+            )
+
+        np.savez_compressed(
+            self.run_dir / "mechanism_updates.npz", **update_arrays
+        )
+
+        edge_arrays: Dict[str, np.ndarray] = {
+            "update_index": np.concatenate(
+                [
+                    np.full(x["num_edges"], x["update_index"], dtype=np.int64)
+                    for x in self.mechanism_updates
+                ]
+            )
+        }
+        for name in self._mechanism_edge_fields or ():
+            edge_arrays[name] = np.concatenate(
+                [x["edges"][name] for x in self.mechanism_updates], axis=0
+            )
+        np.savez_compressed(self.run_dir / "mechanism_edges.npz", **edge_arrays)

@@ -345,7 +345,320 @@ class DPVO:
             full_target, full_weight, lmbda, full_ii, full_jj, full_kk, t0, self.n, M=self.M, iterations=2, eff_impl=True)
         self.ran_global_ba[self.n] = True
 
+    @staticmethod
+    def _trace_quantile(values, q):
+        values = values.detach().float().reshape(-1)
+        if values.numel() == 0:
+            return float("nan")
+        values = values[torch.isfinite(values)]
+        if values.numel() == 0:
+            return float("nan")
+        return float(torch.quantile(values, q).item())
+
+    @staticmethod
+    def _trace_normalized_entropy(values):
+        values = values.detach().float()
+        if values.shape[-1] <= 1:
+            return torch.zeros(values.shape[:-1], device=values.device)
+        probability = torch.softmax(values, dim=-1)
+        entropy = -(probability * probability.clamp_min(1e-12).log()).sum(dim=-1)
+        return entropy / np.log(values.shape[-1])
+
+    def _record_mechanism_update(
+        self,
+        *,
+        frame_id,
+        coords_before,
+        corr,
+        delta,
+        weight,
+        target,
+        ii,
+        jj,
+        kk,
+        poses_before,
+        disparities_before,
+        valid_depth_before,
+        pose_jacobian_i,
+        pose_jacobian_j,
+        depth_jacobian,
+        ba_mode,
+        ba_failed,
+    ):
+        """Compute research-only edge and BA diagnostics for one update."""
+        center = self.P // 2
+        num_edges = int(ii.numel())
+        if num_edges == 0:
+            return
+
+        coords_before_center = coords_before[..., center, center][0].float()
+        coords_after = self.reproject()
+        coords_after_center = coords_after[..., center, center][0].float()
+        _, valid_depth_after_grid = pops.transform(
+            SE3(self.poses),
+            self.patches,
+            self.intrinsics,
+            ii,
+            jj,
+            kk,
+            valid=True,
+        )
+        valid_depth_after = valid_depth_after_grid[0, :, center, center] > 0.5
+
+        corr_values = corr[0].float()
+        corr_top2 = torch.topk(corr_values, k=2, dim=-1).values
+        corr_levels = corr_values.reshape(num_edges, -1, 2)
+        corr_level0 = corr_levels[..., 0]
+        corr_level1 = corr_levels[..., 1]
+        corr_level0_top2 = torch.topk(corr_level0, k=2, dim=-1).values
+        corr_level1_top2 = torch.topk(corr_level1, k=2, dim=-1).values
+
+        weight_values = weight[0].float()
+        delta_values = delta[0].float()
+        target_values = target[0].float()
+        finite_weight = torch.nan_to_num(
+            weight_values, nan=0.0, posinf=0.0, neginf=0.0
+        ).clamp_min(0.0)
+        edge_confidence = finite_weight.mean(dim=-1)
+        pose_jacobian_i = pose_jacobian_i[0].float()
+        pose_jacobian_j = pose_jacobian_j[0].float()
+        depth_jacobian = depth_jacobian[0].float()
+
+        patch_centers = self.patches[0, kk, :, center, center].float()
+        patch_xy = patch_centers[:, :2]
+        disparities_after = self.pg.patches_[
+            :self.n, :, 2, center, center
+        ].detach().float()
+        edge_disparity_before = disparities_before.reshape(-1)[kk]
+        edge_disparity_after = disparities_after.reshape(-1)[kk]
+        disparity_relative_change = (
+            (edge_disparity_after - edge_disparity_before).abs()
+            / edge_disparity_before.abs().clamp_min(1e-6)
+        )
+
+        feature_height = self.ht // self.RES
+        feature_width = self.wd // self.RES
+
+        def in_bounds(coords):
+            return (
+                torch.isfinite(coords).all(dim=-1)
+                & (coords[:, 0] >= 0)
+                & (coords[:, 0] < feature_width)
+                & (coords[:, 1] >= 0)
+                & (coords[:, 1] < feature_height)
+            )
+
+        def border_margin(coords):
+            return torch.stack(
+                (
+                    coords[:, 0],
+                    coords[:, 1],
+                    (feature_width - 1) - coords[:, 0],
+                    (feature_height - 1) - coords[:, 1],
+                ),
+                dim=-1,
+            ).min(dim=-1).values
+
+        in_bounds_before = in_bounds(coords_before_center)
+        in_bounds_after = in_bounds(coords_after_center)
+        pre_residual = target_values - coords_before_center
+        post_residual = target_values - coords_after_center
+        pre_residual_norm = pre_residual.norm(dim=-1)
+        post_residual_norm = post_residual.norm(dim=-1)
+
+        poses_after = self.pg.poses_[:self.n].detach().float()
+        translation_update = (
+            poses_after[:, :3] - poses_before[:, :3]
+        ).norm(dim=-1)
+        quaternion_before = F.normalize(poses_before[:, 3:7].float(), dim=-1)
+        quaternion_after = F.normalize(poses_after[:, 3:7], dim=-1)
+        quaternion_dot = (
+            quaternion_before * quaternion_after
+        ).sum(dim=-1).abs().clamp(max=1.0)
+        rotation_update = 2.0 * torch.acos(quaternion_dot)
+
+        confidence_sum = edge_confidence.sum()
+        effective_support = confidence_sum.square() / (
+            edge_confidence.square().sum() + 1e-12
+        )
+
+        spatial_weight = edge_confidence / confidence_sum.clamp_min(1e-12)
+        spatial_mean = (spatial_weight[:, None] * patch_xy).sum(dim=0)
+        spatial_delta = patch_xy - spatial_mean
+        spatial_covariance = (
+            spatial_weight[:, None, None]
+            * spatial_delta[:, :, None]
+            * spatial_delta[:, None, :]
+        ).sum(dim=0)
+        spatial_eigenvalues = torch.linalg.eigvalsh(spatial_covariance.float())
+
+        finite_pose_jacobian_j = torch.nan_to_num(
+            pose_jacobian_j, nan=0.0, posinf=0.0, neginf=0.0
+        )
+        pose_information = torch.einsum(
+            "eai,ea,eaj->ij",
+            finite_pose_jacobian_j,
+            finite_weight,
+            finite_pose_jacobian_j,
+        ) / max(num_edges, 1)
+        pose_information_eigenvalues = torch.linalg.eigvalsh(
+            pose_information
+        ).clamp_min(0.0)
+
+        unique_patches, patch_inverse = torch.unique(kk, return_inverse=True)
+        patch_confidence_sum = torch.zeros(
+            unique_patches.numel(), device=kk.device, dtype=edge_confidence.dtype
+        )
+        patch_edge_count = torch.zeros_like(patch_confidence_sum)
+        patch_confidence_sum.scatter_add_(0, patch_inverse, edge_confidence)
+        patch_edge_count.scatter_add_(0, patch_inverse, torch.ones_like(edge_confidence))
+        patch_confidence = patch_confidence_sum / patch_edge_count.clamp_min(1.0)
+        patch_effective_support = patch_confidence.sum().square() / (
+            patch_confidence.square().sum() + 1e-12
+        )
+
+        ii_cpu = ii.detach().cpu().numpy()
+        jj_cpu = jj.detach().cpu().numpy()
+        source_input_frame = self.pg.tstamps_[ii_cpu].copy()
+        target_input_frame = self.pg.tstamps_[jj_cpu].copy()
+
+        weighted_post_residual = (
+            edge_confidence * post_residual_norm
+        ).sum() / confidence_sum.clamp_min(1e-12)
+
+        edge_data = {
+            "ii": ii,
+            "jj": jj,
+            "kk": kk,
+            "source_input_frame": source_input_frame,
+            "target_input_frame": target_input_frame,
+            "patch_index": kk.remainder(self.M),
+            "patch_age": (self.n - 1 - ii).float(),
+            "temporal_gap": (jj - ii).abs().float(),
+            "patch_x": patch_xy[:, 0],
+            "patch_y": patch_xy[:, 1],
+            "patch_border_margin": border_margin(patch_xy),
+            "patch_disparity_before": edge_disparity_before,
+            "patch_disparity_after": edge_disparity_after,
+            "disparity_relative_change": disparity_relative_change,
+            "corr_mean": corr_values.mean(dim=-1),
+            "corr_std": corr_values.std(dim=-1, unbiased=False),
+            "corr_abs_mean": corr_values.abs().mean(dim=-1),
+            "corr_peak": corr_top2[:, 0],
+            "corr_peak_margin": corr_top2[:, 0] - corr_top2[:, 1],
+            "corr_entropy": self._trace_normalized_entropy(corr_values),
+            "corr_level0_peak": corr_level0_top2[:, 0],
+            "corr_level0_peak_margin": (
+                corr_level0_top2[:, 0] - corr_level0_top2[:, 1]
+            ),
+            "corr_level0_entropy": self._trace_normalized_entropy(corr_level0),
+            "corr_level1_peak": corr_level1_top2[:, 0],
+            "corr_level1_peak_margin": (
+                corr_level1_top2[:, 0] - corr_level1_top2[:, 1]
+            ),
+            "corr_level1_entropy": self._trace_normalized_entropy(corr_level1),
+            "delta_x": delta_values[:, 0],
+            "delta_y": delta_values[:, 1],
+            "delta_norm": delta_values.norm(dim=-1),
+            "weight_x": weight_values[:, 0],
+            "weight_y": weight_values[:, 1],
+            "weight_mean": edge_confidence,
+            "weight_min": weight_values.min(dim=-1).values,
+            "pose_jacobian_i_norm": pose_jacobian_i.norm(dim=(-2, -1)),
+            "pose_jacobian_j_norm": pose_jacobian_j.norm(dim=(-2, -1)),
+            "depth_jacobian_norm": depth_jacobian.norm(dim=(-2, -1)),
+            "pose_information_trace": (
+                finite_weight
+                * finite_pose_jacobian_j.square().sum(dim=-1)
+            ).sum(dim=-1),
+            "coords_before": coords_before_center,
+            "coords_after": coords_after_center,
+            "target": target_values,
+            "pre_residual_norm": pre_residual_norm,
+            "post_residual_norm": post_residual_norm,
+            "weighted_post_residual": edge_confidence * post_residual_norm,
+            "in_bounds_before": in_bounds_before,
+            "in_bounds_after": in_bounds_after,
+            "valid_depth_before": valid_depth_before,
+            "valid_depth_after": valid_depth_after,
+            "projection_border_margin_before": border_margin(coords_before_center),
+            "projection_border_margin_after": border_margin(coords_after_center),
+            "geometric_flow_before": (coords_before_center - patch_xy).norm(dim=-1),
+            "geometric_flow_after": (coords_after_center - patch_xy).norm(dim=-1),
+        }
+        update_data = {
+            "confidence_sum": confidence_sum,
+            "effective_support": effective_support,
+            "effective_support_ratio": effective_support / max(num_edges, 1),
+            "num_unique_patches": unique_patches.numel(),
+            "patch_effective_support": patch_effective_support,
+            "patch_effective_support_ratio": (
+                patch_effective_support / max(unique_patches.numel(), 1)
+            ),
+            "low_confidence_patch_fraction_010": (
+                patch_confidence < 0.10
+            ).float().mean(),
+            "low_confidence_patch_fraction_025": (
+                patch_confidence < 0.25
+            ).float().mean(),
+            "low_confidence_patch_fraction_050": (
+                patch_confidence < 0.50
+            ).float().mean(),
+            "low_weight_fraction_010": (edge_confidence < 0.10).float().mean(),
+            "low_weight_fraction_025": (edge_confidence < 0.25).float().mean(),
+            "low_weight_fraction_050": (edge_confidence < 0.50).float().mean(),
+            "weighted_post_residual_mean": weighted_post_residual,
+            "spatial_covariance_min_eigenvalue": spatial_eigenvalues[0],
+            "spatial_covariance_max_eigenvalue": spatial_eigenvalues[-1],
+            "spatial_covariance_eigenvalue_ratio": (
+                spatial_eigenvalues[0]
+                / spatial_eigenvalues[-1].clamp_min(1e-12)
+            ),
+            "pose_information_min_eigenvalue": pose_information_eigenvalues[0],
+            "pose_information_max_eigenvalue": pose_information_eigenvalues[-1],
+            "pose_information_eigenvalue_ratio": (
+                pose_information_eigenvalues[0]
+                / pose_information_eigenvalues[-1].clamp_min(1e-12)
+            ),
+            "pose_information_trace": torch.trace(pose_information),
+            "pose_translation_update_median": self._trace_quantile(
+                translation_update, 0.50
+            ),
+            "pose_translation_update_q90": self._trace_quantile(
+                translation_update, 0.90
+            ),
+            "pose_translation_update_max": self._trace_quantile(
+                translation_update, 1.00
+            ),
+            "pose_rotation_update_median": self._trace_quantile(
+                rotation_update, 0.50
+            ),
+            "pose_rotation_update_q90": self._trace_quantile(
+                rotation_update, 0.90
+            ),
+            "pose_rotation_update_max": self._trace_quantile(
+                rotation_update, 1.00
+            ),
+            "graph_unique_source_frames": torch.unique(ii).numel(),
+            "graph_unique_target_frames": torch.unique(jj).numel(),
+        }
+
+        self.trace_logger.record_mechanism_update(
+            frame_id=frame_id,
+            graph_n=self.n,
+            ba_mode=ba_mode,
+            ba_failed=ba_failed,
+            edge_data=edge_data,
+            update_data=update_data,
+        )
+
     def update(self):
+        frame_id = int(self.counter - 1)
+        trace_mechanism = (
+            self.trace_logger is not None
+            and self.trace_logger.should_record_mechanism(frame_id)
+        )
+
         with Timer("other", enabled=self.enable_timing):
             coords = self.reproject()
 
@@ -362,10 +675,45 @@ class DPVO:
         self.pg.target = target
         self.pg.weight = weight
 
+        trace_context = None
+        if trace_mechanism:
+            center = self.P // 2
+            _, valid_depth_before, jacobians_before = pops.transform(
+                SE3(self.poses),
+                self.patches,
+                self.intrinsics,
+                self.pg.ii,
+                self.pg.jj,
+                self.pg.kk,
+                jacobian=True,
+            )
+            trace_context = {
+                "frame_id": frame_id,
+                "coords_before": coords,
+                "corr": corr,
+                "delta": delta,
+                "weight": weight,
+                "target": target,
+                "ii": self.pg.ii.detach().clone(),
+                "jj": self.pg.jj.detach().clone(),
+                "kk": self.pg.kk.detach().clone(),
+                "poses_before": self.pg.poses_[:self.n].detach().clone(),
+                "disparities_before": self.pg.patches_[
+                    :self.n, :, 2, center, center
+                ].detach().clone(),
+                "valid_depth_before": valid_depth_before[0] > 0.5,
+                "pose_jacobian_i": jacobians_before[0],
+                "pose_jacobian_j": jacobians_before[1],
+                "depth_jacobian": jacobians_before[2],
+            }
+
         with Timer("BA", enabled=self.enable_timing):
+            ba_mode = "local"
+            ba_failed = False
             try:
                 # run global bundle adjustment if there exist long-range edges
                 if (self.pg.ii < self.n - self.cfg.REMOVAL_WINDOW - 1).any() and not self.ran_global_ba[self.n]:
+                    ba_mode = "global"
                     self.__run_global_BA()
                 else:
                     t0 = self.n - self.cfg.OPTIMIZATION_WINDOW if self.is_initialized else 1
@@ -373,7 +721,15 @@ class DPVO:
                     fastba.BA(self.poses, self.patches, self.intrinsics, 
                         target, weight, lmbda, self.pg.ii, self.pg.jj, self.pg.kk, t0, self.n, M=self.M, iterations=2, eff_impl=False)
             except:
+                ba_failed = True
                 print("Warning BA failed...")
+
+            if trace_context is not None:
+                self._record_mechanism_update(
+                    **trace_context,
+                    ba_mode=ba_mode,
+                    ba_failed=ba_failed,
+                )
 
             points = pops.point_cloud(SE3(self.poses), self.patches[:, :self.m], self.intrinsics, self.ix[:self.m])
             points = (points[...,1,1,:3] / points[...,1,1,3:]).reshape(-1, 3)

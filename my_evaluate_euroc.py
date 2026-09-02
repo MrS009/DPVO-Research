@@ -157,6 +157,18 @@ if __name__ == '__main__':
         default=None,
         help='Unique trace/run identifier; required with --trace_dir'
     )
+    parser.add_argument(
+        '--mechanism_trace_start',
+        type=int,
+        default=None,
+        help='First input-frame index recorded by the mechanism trace (inclusive)'
+    )
+    parser.add_argument(
+        '--mechanism_trace_end',
+        type=int,
+        default=None,
+        help='Last input-frame index recorded by the mechanism trace (inclusive)'
+    )
 
 #    
     args = parser.parse_args()
@@ -173,6 +185,25 @@ if __name__ == '__main__':
 
     if (args.trace_dir is None) != (args.run_id is None):
         raise ValueError("Use --trace_dir and --run_id together")
+
+    mechanism_window = (
+        args.mechanism_trace_start,
+        args.mechanism_trace_end,
+    )
+    if (mechanism_window[0] is None) != (mechanism_window[1] is None):
+        raise ValueError(
+            "Use --mechanism_trace_start and --mechanism_trace_end together"
+        )
+    if mechanism_window[0] is not None:
+        if args.trace_dir is None:
+            raise ValueError("Mechanism tracing requires --trace_dir and --run_id")
+        if mechanism_window[0] < 0:
+            raise ValueError("--mechanism_trace_start must be non-negative")
+        if mechanism_window[1] < mechanism_window[0]:
+            raise ValueError(
+                "--mechanism_trace_end must be greater than or equal to "
+                "--mechanism_trace_start"
+            )
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -237,18 +268,34 @@ if __name__ == '__main__':
 
         trace_logger = None
         if args.trace_dir is not None:
+            repository_root = Path(__file__).resolve().parent
             try:
                 git_commit = subprocess.check_output(
                     ["git", "rev-parse", "HEAD"],
-                    cwd=Path(__file__).resolve().parent,
+                    cwd=repository_root,
                     text=True,
                 ).strip()
+                git_branch = subprocess.check_output(
+                    ["git", "branch", "--show-current"],
+                    cwd=repository_root,
+                    text=True,
+                ).strip()
+                tracked_status = subprocess.check_output(
+                    ["git", "status", "--porcelain", "--untracked-files=no"],
+                    cwd=repository_root,
+                    text=True,
+                ).strip()
+                git_tracked_files_dirty = bool(tracked_status)
             except (OSError, subprocess.CalledProcessError):
                 git_commit = None
+                git_branch = None
+                git_tracked_files_dirty = None
 
             trace_logger = PatchTraceLogger(
                 args.trace_dir,
                 args.run_id,
+                mechanism_trace_start=args.mechanism_trace_start,
+                mechanism_trace_end=args.mechanism_trace_end,
                 metadata={
                     "scene": scene,
                     "image_directory": str(Path(imagedir).resolve()),
@@ -257,6 +304,8 @@ if __name__ == '__main__':
                     "config_file": str(Path(args.config).resolve()),
                     "config_dump": str(cfg),
                     "git_commit": git_commit,
+                    "git_branch": git_branch,
+                    "git_tracked_files_dirty": git_tracked_files_dirty,
                     "global_seed": args.seed,
                     "patch_seed": (
                         None if is_hybrid_patch_run else args.patch_seed
@@ -271,6 +320,8 @@ if __name__ == '__main__':
                     "centroid_selection_strategy": cfg.CENTROID_SEL_STRAT,
                     "mixed_precision": bool(cfg.MIXED_PRECISION),
                     "patches_per_frame": int(cfg.PATCHES_PER_FRAME),
+                    "mechanism_trace_start": args.mechanism_trace_start,
+                    "mechanism_trace_end": args.mechanism_trace_end,
                 },
             )
 
