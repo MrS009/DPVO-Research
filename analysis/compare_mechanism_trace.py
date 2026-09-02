@@ -13,6 +13,7 @@ import argparse
 import csv
 import json
 import math
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -92,7 +93,6 @@ def validate_metadata(reference, comparison):
         "patches_per_frame",
         "mechanism_trace_start",
         "mechanism_trace_end",
-        "git_commit",
         "git_branch",
     )
     mismatches = [
@@ -116,6 +116,35 @@ def validate_metadata(reference, comparison):
             "Tracked source files were dirty or their state was unknown for: "
             + ", ".join(dirty_runs)
         )
+
+
+def collector_files_unchanged(reference_commit, comparison_commit):
+    """Check whether the code that produced trace tensors changed."""
+    if not reference_commit or not comparison_commit:
+        return None
+    if reference_commit == comparison_commit:
+        return True
+    repository_root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [
+            "git",
+            "diff",
+            "--quiet",
+            reference_commit,
+            comparison_commit,
+            "--",
+            "dpvo/dpvo.py",
+            "dpvo/research_logger.py",
+            "my_evaluate_euroc.py",
+        ],
+        cwd=repository_root,
+        check=False,
+    )
+    if completed.returncode == 0:
+        return True
+    if completed.returncode == 1:
+        return False
+    return None
 
 
 def first_pre_switch_patch_mismatch(reference, comparison, switch_frame):
@@ -245,44 +274,54 @@ def add_keyframe_metrics(updates, events):
     return enriched
 
 
-def aggregate_by_frame(updates, fields):
-    frame_ids = updates["frame_id"].astype(np.int64)
-    unique_frames = np.unique(frame_ids)
-    aggregate = {"frame_id": unique_frames}
-    for name in fields:
-        values = updates[name].astype(np.float64)
-        frame_values = []
-        for frame in unique_frames:
-            selected = values[frame_ids == frame]
-            finite = selected[np.isfinite(selected)]
-            frame_values.append(np.mean(finite) if finite.size else np.nan)
-        aggregate[name] = np.asarray(frame_values, dtype=np.float64)
-    return aggregate
+def update_occurrences(frame_ids):
+    """Number repeated optimization iterations within each input frame."""
+    counts = {}
+    occurrences = np.empty(len(frame_ids), dtype=np.int64)
+    for index, frame in enumerate(frame_ids):
+        frame = int(frame)
+        occurrences[index] = counts.get(frame, 0)
+        counts[frame] = int(occurrences[index]) + 1
+    return occurrences
 
 
-def align_frames(reference, comparison, fields, start_frame, end_frame):
-    reference_index = {int(frame): i for i, frame in enumerate(reference["frame_id"])}
-    comparison_index = {int(frame): i for i, frame in enumerate(comparison["frame_id"])}
-    common = np.asarray(
-        [
-            frame
-            for frame in sorted(set(reference_index) & set(comparison_index))
-            if start_frame <= frame <= end_frame
-        ],
-        dtype=np.int64,
-    )
-    if common.size == 0:
+def align_updates(reference, comparison, fields, start_frame, end_frame):
+    reference_frames = reference["frame_id"].astype(np.int64)
+    comparison_frames = comparison["frame_id"].astype(np.int64)
+    reference_occurrences = update_occurrences(reference_frames)
+    comparison_occurrences = update_occurrences(comparison_frames)
+    reference_index = {
+        (int(frame), int(occurrence)): index
+        for index, (frame, occurrence) in enumerate(
+            zip(reference_frames, reference_occurrences)
+        )
+    }
+    comparison_index = {
+        (int(frame), int(occurrence)): index
+        for index, (frame, occurrence) in enumerate(
+            zip(comparison_frames, comparison_occurrences)
+        )
+    }
+    common = [
+        key
+        for key in sorted(set(reference_index) & set(comparison_index))
+        if start_frame <= key[0] <= end_frame
+    ]
+    if not common:
         raise ValueError(
-            f"No aligned mechanism frames in inclusive range {start_frame}-{end_frame}"
+            f"No aligned mechanism updates in inclusive range {start_frame}-{end_frame}"
         )
 
-    aligned = {"frame_id": common}
+    aligned = {
+        "frame_id": np.asarray([key[0] for key in common], dtype=np.int64),
+        "update_in_frame": np.asarray([key[1] for key in common], dtype=np.int64),
+    }
     for name in fields:
         aligned[f"{name}__reference"] = np.asarray(
-            [reference[name][reference_index[int(frame)]] for frame in common]
+            [reference[name][reference_index[key]] for key in common]
         )
         aligned[f"{name}__comparison"] = np.asarray(
-            [comparison[name][comparison_index[int(frame)]] for frame in common]
+            [comparison[name][comparison_index[key]] for key in common]
         )
     return aligned
 
@@ -316,7 +355,7 @@ def rank_metrics(aligned, fields, switch_frame, analysis_end, sustain):
     baseline_mask = frames < switch_frame
     analysis_mask = (frames >= switch_frame) & (frames <= analysis_end)
     if baseline_mask.sum() < 2:
-        raise ValueError("At least two aligned pre-switch frames are required")
+        raise ValueError("At least two aligned pre-switch updates are required")
     if analysis_mask.sum() < sustain:
         raise ValueError("Analysis window is shorter than the sustain requirement")
 
@@ -387,15 +426,18 @@ def write_csv(path, rows, fieldnames):
         writer.writerows(rows)
 
 
-def write_frame_metrics(path, aligned, fields):
-    columns = ["frame_id"]
+def write_update_metrics(path, aligned, fields):
+    columns = ["frame_id", "update_in_frame"]
     for name in fields:
         columns.extend(
             (f"{name}__reference", f"{name}__comparison", f"{name}__difference")
         )
     rows = []
     for index, frame in enumerate(aligned["frame_id"]):
-        row = {"frame_id": int(frame)}
+        row = {
+            "frame_id": int(frame),
+            "update_in_frame": int(aligned["update_in_frame"][index]),
+        }
         for name in fields:
             reference = float(aligned[f"{name}__reference"][index])
             comparison = float(aligned[f"{name}__comparison"][index])
@@ -460,6 +502,21 @@ def main():
         args.comparison_trace
     )
     validate_metadata(ref_meta, cmp_meta)
+    collector_unchanged = collector_files_unchanged(
+        ref_meta.get("git_commit"), cmp_meta.get("git_commit")
+    )
+    if collector_unchanged is False:
+        raise ValueError(
+            "DPVO mechanism data-collection files changed between trace commits"
+        )
+    if collector_unchanged is None:
+        print(
+            "WARNING: unable to verify collector files between trace commits."
+        )
+    elif ref_meta.get("git_commit") != cmp_meta.get("git_commit"):
+        print(
+            "PASS: trace commits differ, but DPVO data-collection files are identical."
+        )
 
     switch_frame = int(ref_meta["patch_switch_frame"])
     ref_updates = add_post_switch_patch_summaries(
@@ -493,11 +550,9 @@ def main():
     if not fields:
         raise ValueError("Traces have no shared scalar mechanism metrics")
 
-    ref_by_frame = aggregate_by_frame(ref_updates, fields)
-    cmp_by_frame = aggregate_by_frame(cmp_updates, fields)
-    aligned = align_frames(
-        ref_by_frame,
-        cmp_by_frame,
+    aligned = align_updates(
+        ref_updates,
+        cmp_updates,
         fields,
         args.analysis_start,
         args.analysis_end,
@@ -532,7 +587,7 @@ def main():
         "first_sustained_frame",
     )
     write_csv(output_dir / "metric_ranking.csv", ranking, ranking_fields)
-    write_frame_metrics(output_dir / "frame_metrics.csv", aligned, fields)
+    write_update_metrics(output_dir / "update_metrics.csv", aligned, fields)
     plot_created = plot_top_metrics(
         output_dir / "top_metrics.png",
         aligned,
@@ -546,6 +601,9 @@ def main():
         "comparison_trace": str(cmp_dir),
         "reference_ate_rmse_m": ref_meta.get("ate_rmse_m"),
         "comparison_ate_rmse_m": cmp_meta.get("ate_rmse_m"),
+        "reference_git_commit": ref_meta.get("git_commit"),
+        "comparison_git_commit": cmp_meta.get("git_commit"),
+        "collector_files_unchanged": collector_unchanged,
         "switch_frame": switch_frame,
         "first_pre_switch_patch_mismatch": patch_mismatch,
         "first_keyframe_decision_divergence": branch_frame,
@@ -553,7 +611,8 @@ def main():
         "requested_analysis_end": args.analysis_end,
         "causal_ranking_end": causal_end,
         "sustain_frames": args.sustain,
-        "num_aligned_frames": int(len(aligned["frame_id"])),
+        "num_aligned_updates": int(len(aligned["frame_id"])),
+        "num_aligned_frames": int(len(np.unique(aligned["frame_id"]))),
         "num_candidate_metrics": len(ranking),
         "plot_created": plot_created,
         "top_metrics": ranking[:20],
@@ -568,7 +627,8 @@ def main():
     print(f"First pre-switch Patch mismatch: {patch_mismatch}")
     print(f"First keyframe-decision divergence: {branch_frame}")
     print(f"Causal ranking window: {switch_frame}-{causal_end}")
-    print(f"Aligned frames: {len(aligned['frame_id'])}")
+    print(f"Aligned updates: {len(aligned['frame_id'])}")
+    print(f"Aligned input frames: {len(np.unique(aligned['frame_id']))}")
     print(f"Candidate metrics: {len(ranking)}")
     print("\nTop candidate metrics:")
     for index, record in enumerate(ranking[:15], start=1):
