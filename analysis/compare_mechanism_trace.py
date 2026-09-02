@@ -39,6 +39,36 @@ _EDGE_ANALYSIS_EXCLUSIONS = {
 }
 
 
+DEFAULT_CALIBRATION_EPSILON = 1e-3
+DEFAULT_SENSITIVITY_EPSILONS = (1e-4, 1e-3, 1e-2)
+PREREGISTERED_CANDIDATES = (
+    {
+        "metric": "post_patch_corr_concentration_median",
+        "short_name": "correlation_concentration",
+        "expected_direction": "lower",
+        "role": "supporting",
+        "formula": "median_post_patch(corr_abs_mean * (1 - corr_entropy))",
+        "interpretation": "lower means weaker or flatter correlation evidence",
+    },
+    {
+        "metric": "post_patch_confidence_over_corr_median",
+        "short_name": "confidence_over_correlation",
+        "expected_direction": "higher",
+        "role": "supporting",
+        "formula": "median_post_patch(weight_mean / (corr_abs_mean + epsilon))",
+        "interpretation": "higher means confidence is large relative to correlation magnitude",
+    },
+    {
+        "metric": "post_patch_overconfidence_risk_median",
+        "short_name": "overconfidence_risk",
+        "expected_direction": "higher",
+        "role": "primary",
+        "formula": "median_post_patch(weight_mean / (corr_concentration + epsilon))",
+        "interpretation": "higher means confidence is large relative to concentrated evidence",
+    },
+)
+
+
 def load_json(path: Path):
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)
@@ -195,7 +225,73 @@ def scalar_numeric_fields(updates):
     return fields
 
 
-def add_post_switch_patch_summaries(updates, edges, switch_frame):
+def add_preregistered_edge_metrics(edges, epsilon=DEFAULT_CALIBRATION_EPSILON):
+    """Derive direction-fixed correlation/calibration metrics for every edge.
+
+    The entropy stored by the trace collector is normalized to approximately
+    [0, 1].  Correlation concentration therefore combines response magnitude
+    and sharpness.  The two ratios test whether DPVO confidence remains high
+    when its correlation evidence is weak or diffuse.
+    """
+    if epsilon <= 0:
+        raise ValueError("Calibration epsilon must be positive")
+    required = ("corr_abs_mean", "corr_entropy", "weight_mean")
+    missing = [name for name in required if name not in edges]
+    if missing:
+        raise ValueError(
+            "Mechanism edge trace lacks preregistered metric inputs: "
+            + ", ".join(missing)
+        )
+
+    corr = edges["corr_abs_mean"].astype(np.float64)
+    entropy = np.clip(edges["corr_entropy"].astype(np.float64), 0.0, 1.0)
+    confidence = edges["weight_mean"].astype(np.float64)
+    concentration = corr * (1.0 - entropy)
+
+    enriched = dict(edges)
+    enriched["corr_concentration"] = concentration
+    enriched["confidence_over_corr"] = confidence / (corr + epsilon)
+    enriched["overconfidence_risk"] = confidence / (concentration + epsilon)
+    return enriched
+
+
+def add_edge_metric_summaries(updates, edges, field_names):
+    """Attach all-edge per-update summaries for selected derived metrics."""
+    enriched = dict(updates)
+    offsets = updates.get("edge_offset")
+    if offsets is None:
+        raise ValueError("Mechanism trace lacks edge_offset")
+    total_edges = len(edges["source_input_frame"])
+    if int(offsets[-1]) != total_edges:
+        raise ValueError("Mechanism update offsets do not match the edge table")
+
+    update_count = len(updates["frame_id"])
+    for name in field_names:
+        values = edges.get(name)
+        if values is None or values.shape != (total_edges,):
+            raise ValueError(f"Invalid edge metric for update summaries: {name}")
+        for statistic in ("mean", "median", "q10", "q90"):
+            enriched[f"{name}_{statistic}"] = np.full(update_count, np.nan)
+        for update_index in range(update_count):
+            start = int(offsets[update_index])
+            end = int(offsets[update_index + 1])
+            current = values[start:end].astype(np.float64)
+            current = current[np.isfinite(current)]
+            if not current.size:
+                continue
+            enriched[f"{name}_mean"][update_index] = np.mean(current)
+            enriched[f"{name}_median"][update_index] = np.median(current)
+            enriched[f"{name}_q10"][update_index] = np.quantile(current, 0.10)
+            enriched[f"{name}_q90"][update_index] = np.quantile(current, 0.90)
+    return enriched
+
+
+def add_post_switch_patch_summaries(
+    updates,
+    edges,
+    switch_frame,
+    field_names=None,
+):
     """Add update summaries for edges sourced from post-switch Patches only."""
     enriched = dict(updates)
     offsets = updates.get("edge_offset")
@@ -213,13 +309,27 @@ def add_post_switch_patch_summaries(updates, edges, switch_frame):
     cohort_count = np.zeros(update_count, dtype=np.int64)
     cohort_fraction = np.zeros(update_count, dtype=np.float64)
 
-    edge_fields = []
-    for name, values in edges.items():
-        if name in _EDGE_ANALYSIS_EXCLUSIONS:
-            continue
-        if values.shape != (total_edges,) or values.dtype.kind not in "biuf":
-            continue
-        edge_fields.append(name)
+    if field_names is None:
+        edge_fields = []
+        for name, values in edges.items():
+            if name in _EDGE_ANALYSIS_EXCLUSIONS:
+                continue
+            if values.shape != (total_edges,) or values.dtype.kind not in "biuf":
+                continue
+            edge_fields.append(name)
+    else:
+        edge_fields = list(field_names)
+        invalid = [
+            name
+            for name in edge_fields
+            if name not in edges
+            or edges[name].shape != (total_edges,)
+            or edges[name].dtype.kind not in "biuf"
+        ]
+        if invalid:
+            raise ValueError(
+                "Invalid requested post-switch edge metrics: " + ", ".join(invalid)
+            )
 
     summaries = {
         f"post_patch_{name}_{statistic}": np.full(update_count, np.nan)
@@ -348,6 +458,235 @@ def earliest_sustained(frames, values, threshold, direction, sustain):
         if np.all(condition[index:index + sustain]):
             return int(current_frames[0])
     return None
+
+
+def _paired_frame_values(aligned, metric, start_frame, end_frame):
+    """Collapse aligned update occurrences to one median value per frame."""
+    frames = aligned["frame_id"].astype(np.int64)
+    reference = aligned[f"{metric}__reference"].astype(np.float64)
+    comparison = aligned[f"{metric}__comparison"].astype(np.float64)
+    selected_frames = np.unique(
+        frames[(frames >= start_frame) & (frames <= end_frame)]
+    )
+    output_frames = []
+    output_reference = []
+    output_comparison = []
+    for frame in selected_frames:
+        selected = frames == frame
+        ref_values = reference[selected & np.isfinite(reference)]
+        cmp_values = comparison[selected & np.isfinite(comparison)]
+        if not ref_values.size or not cmp_values.size:
+            continue
+        output_frames.append(int(frame))
+        output_reference.append(float(np.median(ref_values)))
+        output_comparison.append(float(np.median(cmp_values)))
+    return (
+        np.asarray(output_frames, dtype=np.int64),
+        np.asarray(output_reference, dtype=np.float64),
+        np.asarray(output_comparison, dtype=np.float64),
+    )
+
+
+def summarize_preregistered_metric(
+    aligned,
+    candidate,
+    switch_frame,
+    causal_end,
+    sustain,
+    branch_frame,
+):
+    metric = candidate["metric"]
+    frames, reference, comparison = _paired_frame_values(
+        aligned, metric, switch_frame, causal_end
+    )
+    if len(frames) < sustain:
+        raise ValueError(
+            f"Insufficient finite frames for preregistered candidate {metric}"
+        )
+
+    direction_sign = 1.0 if candidate["expected_direction"] == "higher" else -1.0
+    difference = comparison - reference
+    expected_effect = direction_sign * difference
+    reference_median = float(np.median(reference))
+    comparison_median = float(np.median(comparison))
+    signed_relative_change = (
+        comparison_median - reference_median
+    ) / max(abs(reference_median), 1e-12)
+    expected_relative_effect = direction_sign * signed_relative_change
+    direction_fraction = float(np.mean(expected_effect > 0.0))
+    onset = earliest_sustained(
+        frames,
+        difference,
+        threshold=0.0,
+        direction=direction_sign,
+        sustain=sustain,
+    )
+
+    late_start = max(switch_frame, causal_end - 11)
+    late = frames >= late_start
+    late_reference = float(np.median(reference[late]))
+    late_comparison = float(np.median(comparison[late]))
+    late_signed_relative_change = (
+        late_comparison - late_reference
+    ) / max(abs(late_reference), 1e-12)
+    return {
+        **candidate,
+        "num_frames": int(len(frames)),
+        "reference_median": reference_median,
+        "comparison_median": comparison_median,
+        "signed_relative_change": signed_relative_change,
+        "expected_relative_effect": expected_relative_effect,
+        "expected_direction_fraction": direction_fraction,
+        "first_sustained_direction_frame": onset,
+        "lead_to_branch_frames": (
+            None if onset is None or branch_frame is None else int(branch_frame - onset)
+        ),
+        "late_window_start": int(late_start),
+        "late_reference_median": late_reference,
+        "late_comparison_median": late_comparison,
+        "late_signed_relative_change": late_signed_relative_change,
+        "late_expected_relative_effect": direction_sign * late_signed_relative_change,
+        "single_pair_direction_pass": bool(
+            expected_relative_effect > 0.0
+            and direction_fraction >= 0.75
+            and onset is not None
+        ),
+    }
+
+
+def preregistered_diagnostics(
+    aligned,
+    switch_frame,
+    causal_end,
+    sustain,
+    branch_frame,
+):
+    rows = [
+        summarize_preregistered_metric(
+            aligned,
+            candidate,
+            switch_frame,
+            causal_end,
+            sustain,
+            branch_frame,
+        )
+        for candidate in PREREGISTERED_CANDIDATES
+    ]
+
+    timeline = []
+    series = {}
+    for candidate in PREREGISTERED_CANDIDATES:
+        metric = candidate["metric"]
+        frames, reference, comparison = _paired_frame_values(
+            aligned, metric, switch_frame, causal_end
+        )
+        series[metric] = {
+            int(frame): (float(ref_value), float(cmp_value))
+            for frame, ref_value, cmp_value in zip(frames, reference, comparison)
+        }
+    common_frames = sorted(
+        set.intersection(*(set(values) for values in series.values()))
+    )
+    for frame in common_frames:
+        row = {"frame_id": frame}
+        for candidate in PREREGISTERED_CANDIDATES:
+            metric = candidate["metric"]
+            ref_value, cmp_value = series[metric][frame]
+            row[f"{candidate['short_name']}__reference"] = ref_value
+            row[f"{candidate['short_name']}__comparison"] = cmp_value
+            row[f"{candidate['short_name']}__difference"] = cmp_value - ref_value
+        timeline.append(row)
+    return rows, timeline
+
+
+def summarize_post_patch_edge_values(updates, edges, switch_frame, values):
+    """Return one post-switch-cohort median per recorded optimizer update."""
+    offsets = updates["edge_offset"]
+    source_frames = edges["source_input_frame"]
+    if values.shape != source_frames.shape or int(offsets[-1]) != len(values):
+        raise ValueError("Edge values do not align with mechanism trace offsets")
+    medians = np.full(len(updates["frame_id"]), np.nan)
+    for update_index in range(len(medians)):
+        start = int(offsets[update_index])
+        end = int(offsets[update_index + 1])
+        selected = source_frames[start:end] >= switch_frame
+        current = values[start:end][selected]
+        current = current[np.isfinite(current)]
+        if current.size:
+            medians[update_index] = np.median(current)
+    return medians
+
+
+def epsilon_sensitivity_diagnostics(
+    reference_updates,
+    reference_edges,
+    comparison_updates,
+    comparison_edges,
+    switch_frame,
+    analysis_start,
+    causal_end,
+    sustain,
+    branch_frame,
+    epsilons,
+):
+    """Evaluate both ratio metrics without selecting epsilon from the outcome."""
+    rows = []
+    for epsilon in epsilons:
+        if epsilon <= 0:
+            raise ValueError("All sensitivity epsilons must be positive")
+        per_run = []
+        for updates, edges in (
+            (reference_updates, reference_edges),
+            (comparison_updates, comparison_edges),
+        ):
+            corr = edges["corr_abs_mean"].astype(np.float64)
+            entropy = np.clip(edges["corr_entropy"].astype(np.float64), 0.0, 1.0)
+            confidence = edges["weight_mean"].astype(np.float64)
+            concentration = corr * (1.0 - entropy)
+            per_run.append(
+                {
+                    "post_patch_confidence_over_corr_median":
+                        summarize_post_patch_edge_values(
+                            updates, edges, switch_frame, confidence / (corr + epsilon)
+                        ),
+                    "post_patch_overconfidence_risk_median":
+                        summarize_post_patch_edge_values(
+                            updates,
+                            edges,
+                            switch_frame,
+                            confidence / (concentration + epsilon),
+                        ),
+                }
+            )
+
+        for candidate in PREREGISTERED_CANDIDATES[1:]:
+            metric = candidate["metric"]
+            ref_temp = {
+                "frame_id": reference_updates["frame_id"],
+                metric: per_run[0][metric],
+            }
+            cmp_temp = {
+                "frame_id": comparison_updates["frame_id"],
+                metric: per_run[1][metric],
+            }
+            aligned = align_updates(
+                ref_temp,
+                cmp_temp,
+                [metric],
+                analysis_start,
+                causal_end,
+            )
+            result = summarize_preregistered_metric(
+                aligned,
+                candidate,
+                switch_frame,
+                causal_end,
+                sustain,
+                branch_frame,
+            )
+            result["epsilon"] = float(epsilon)
+            rows.append(result)
+    return rows
 
 
 def rank_metrics(aligned, fields, switch_frame, analysis_end, sustain):
@@ -479,6 +818,46 @@ def plot_top_metrics(path, aligned, ranking, switch_frame, branch_frame):
     return True
 
 
+def plot_preregistered_candidates(
+    path,
+    aligned,
+    switch_frame,
+    causal_end,
+    branch_frame,
+):
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return False
+
+    figure, axes = plt.subplots(
+        len(PREREGISTERED_CANDIDATES),
+        1,
+        figsize=(12, 9),
+        sharex=True,
+        squeeze=False,
+    )
+    for axis, candidate in zip(axes.flat, PREREGISTERED_CANDIDATES):
+        metric = candidate["metric"]
+        frames, reference, comparison = _paired_frame_values(
+            aligned, metric, switch_frame, causal_end
+        )
+        axis.plot(frames, reference, label="reference", linewidth=1.7)
+        axis.plot(frames, comparison, label="comparison", linewidth=1.7)
+        axis.axvline(switch_frame, color="black", linestyle="--", linewidth=1)
+        if branch_frame is not None:
+            axis.axvline(branch_frame, color="red", linestyle=":", linewidth=1)
+        axis.set_ylabel(candidate["short_name"].replace("_", "\n"), fontsize=8)
+        axis.grid(alpha=0.25)
+    axes.flat[0].legend(fontsize=8)
+    axes.flat[-1].set_xlabel("input frame")
+    figure.suptitle("Preregistered post-switch Patch diagnostics")
+    figure.tight_layout()
+    figure.savefig(path, dpi=180)
+    plt.close(figure)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("reference_trace", help="Reference mechanism-trace directory")
@@ -486,6 +865,19 @@ def main():
     parser.add_argument("--analysis_start", type=int, default=60)
     parser.add_argument("--analysis_end", type=int, default=108)
     parser.add_argument("--sustain", type=int, default=3)
+    parser.add_argument(
+        "--calibration_epsilon",
+        type=float,
+        default=DEFAULT_CALIBRATION_EPSILON,
+        help="Fixed epsilon for confidence/evidence ratios (default: 1e-3)",
+    )
+    parser.add_argument(
+        "--sensitivity_epsilons",
+        type=float,
+        nargs="+",
+        default=list(DEFAULT_SENSITIVITY_EPSILONS),
+        help="Epsilons reported in the preregistered sensitivity table",
+    )
     parser.add_argument("--output_dir", type=str, default=None)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
@@ -494,6 +886,12 @@ def main():
         raise ValueError("Invalid inclusive analysis frame range")
     if args.sustain < 1:
         raise ValueError("--sustain must be positive")
+    if args.calibration_epsilon <= 0:
+        raise ValueError("--calibration_epsilon must be positive")
+    if not args.sensitivity_epsilons or any(
+        epsilon <= 0 for epsilon in args.sensitivity_epsilons
+    ):
+        raise ValueError("--sensitivity_epsilons must all be positive")
 
     ref_dir, ref_meta, ref_frames, ref_updates, ref_edges, ref_events = load_trace(
         args.reference_trace
@@ -519,11 +917,28 @@ def main():
         )
 
     switch_frame = int(ref_meta["patch_switch_frame"])
+    ref_edges_enriched = add_preregistered_edge_metrics(
+        ref_edges, args.calibration_epsilon
+    )
+    cmp_edges_enriched = add_preregistered_edge_metrics(
+        cmp_edges, args.calibration_epsilon
+    )
+    derived_edge_fields = (
+        "corr_concentration",
+        "confidence_over_corr",
+        "overconfidence_risk",
+    )
+    ref_updates = add_edge_metric_summaries(
+        ref_updates, ref_edges_enriched, derived_edge_fields
+    )
+    cmp_updates = add_edge_metric_summaries(
+        cmp_updates, cmp_edges_enriched, derived_edge_fields
+    )
     ref_updates = add_post_switch_patch_summaries(
-        ref_updates, ref_edges, switch_frame
+        ref_updates, ref_edges_enriched, switch_frame
     )
     cmp_updates = add_post_switch_patch_summaries(
-        cmp_updates, cmp_edges, switch_frame
+        cmp_updates, cmp_edges_enriched, switch_frame
     )
     ref_updates = add_keyframe_metrics(ref_updates, ref_events)
     cmp_updates = add_keyframe_metrics(cmp_updates, cmp_events)
@@ -564,6 +979,25 @@ def main():
         causal_end,
         args.sustain,
     )
+    candidate_rows, candidate_timeline = preregistered_diagnostics(
+        aligned,
+        switch_frame,
+        causal_end,
+        args.sustain,
+        branch_frame,
+    )
+    sensitivity_rows = epsilon_sensitivity_diagnostics(
+        ref_updates,
+        ref_edges,
+        cmp_updates,
+        cmp_edges,
+        switch_frame,
+        args.analysis_start,
+        causal_end,
+        args.sustain,
+        branch_frame,
+        args.sensitivity_epsilons,
+    )
 
     default_output = cmp_dir / f"comparison_vs_{ref_dir.name}"
     output_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else default_output
@@ -588,11 +1022,36 @@ def main():
     )
     write_csv(output_dir / "metric_ranking.csv", ranking, ranking_fields)
     write_update_metrics(output_dir / "update_metrics.csv", aligned, fields)
+    candidate_fields = tuple(candidate_rows[0].keys())
+    write_csv(
+        output_dir / "preregistered_candidates.csv",
+        candidate_rows,
+        candidate_fields,
+    )
+    timeline_fields = tuple(candidate_timeline[0].keys())
+    write_csv(
+        output_dir / "candidate_timeline.csv",
+        candidate_timeline,
+        timeline_fields,
+    )
+    sensitivity_fields = tuple(sensitivity_rows[0].keys())
+    write_csv(
+        output_dir / "epsilon_sensitivity.csv",
+        sensitivity_rows,
+        sensitivity_fields,
+    )
     plot_created = plot_top_metrics(
         output_dir / "top_metrics.png",
         aligned,
         ranking,
         switch_frame,
+        branch_frame,
+    )
+    candidate_plot_created = plot_preregistered_candidates(
+        output_dir / "preregistered_candidates.png",
+        aligned,
+        switch_frame,
+        causal_end,
         branch_frame,
     )
 
@@ -611,10 +1070,15 @@ def main():
         "requested_analysis_end": args.analysis_end,
         "causal_ranking_end": causal_end,
         "sustain_frames": args.sustain,
+        "calibration_epsilon": args.calibration_epsilon,
+        "sensitivity_epsilons": args.sensitivity_epsilons,
         "num_aligned_updates": int(len(aligned["frame_id"])),
         "num_aligned_frames": int(len(np.unique(aligned["frame_id"]))),
         "num_candidate_metrics": len(ranking),
         "plot_created": plot_created,
+        "candidate_plot_created": candidate_plot_created,
+        "preregistered_candidates": candidate_rows,
+        "epsilon_sensitivity": sensitivity_rows,
         "top_metrics": ranking[:20],
     }
     with (output_dir / "summary.json").open("w", encoding="utf-8") as handle:
@@ -630,6 +1094,17 @@ def main():
     print(f"Aligned updates: {len(aligned['frame_id'])}")
     print(f"Aligned input frames: {len(np.unique(aligned['frame_id']))}")
     print(f"Candidate metrics: {len(ranking)}")
+    print("\nPreregistered candidate diagnostics:")
+    for record in candidate_rows:
+        print(
+            f"- {record['short_name']}: "
+            f"change={record['signed_relative_change']:+.1%}, "
+            f"expected-direction frames="
+            f"{record['expected_direction_fraction']:.1%}, "
+            f"first={record['first_sustained_direction_frame']}, "
+            f"lead={record['lead_to_branch_frames']}, "
+            f"direction-pass={record['single_pair_direction_pass']}"
+        )
     print("\nTop candidate metrics:")
     for index, record in enumerate(ranking[:15], start=1):
         first = record["first_sustained_frame"]
