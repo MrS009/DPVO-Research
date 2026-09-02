@@ -122,6 +122,16 @@ class Patchifier(nn.Module):
         self.hybrid_patch_debug_printed = False
         self.hybrid_switch_debug_printed = False
 
+        # EXP: an arbitrary, frame-indexed Patch-seed schedule for causal
+        # intervention experiments. Every unique seed stream advances on every
+        # input frame, including frames where it is inactive. Consequently, a
+        # stream selected at frame t uses the same coordinates as a pure
+        # FIXED_RANDOM run with that seed at frame t.
+        self.scheduled_patch_schedule = ((0, 0),)
+        self.scheduled_patch_frame_index = 0
+        self.scheduled_patch_generators = {}
+        self.scheduled_patch_announced_starts = set()
+
 
     def set_fixed_patch_seed(self, seed):
         """Set the RNG seed used only for FIXED_RANDOM patch sampling."""
@@ -149,6 +159,39 @@ class Patchifier(nn.Module):
         self.hybrid_post_patch_generator.manual_seed(self.hybrid_post_patch_seed)
         self.hybrid_patch_debug_printed = False
         self.hybrid_switch_debug_printed = False
+
+
+    def set_scheduled_patch_seeds(self, schedule):
+        """Configure aligned RNG streams for SCHEDULED_FIXED_RANDOM.
+
+        ``schedule`` is an ordered sequence of ``(start_frame, seed)`` pairs.
+        It must begin at frame zero and have strictly increasing start frames.
+        A generator is maintained for every unique seed and all generators are
+        advanced on every input frame so every selected stream stays aligned
+        with its corresponding pure FIXED_RANDOM reference run.
+        """
+        normalized = tuple((int(frame), int(seed)) for frame, seed in schedule)
+        if not normalized:
+            raise ValueError("Patch seed schedule must not be empty")
+        if normalized[0][0] != 0:
+            raise ValueError("Patch seed schedule must start at frame 0")
+        starts = [frame for frame, _ in normalized]
+        if any(frame < 0 for frame in starts):
+            raise ValueError("Patch seed schedule frames must be non-negative")
+        if any(current >= following for current, following in zip(starts, starts[1:])):
+            raise ValueError(
+                "Patch seed schedule start frames must be strictly increasing"
+            )
+
+        self.scheduled_patch_schedule = normalized
+        self.scheduled_patch_frame_index = 0
+        self.scheduled_patch_generators = {}
+        for _, seed in normalized:
+            if seed not in self.scheduled_patch_generators:
+                generator = torch.Generator(device="cuda")
+                generator.manual_seed(seed)
+                self.scheduled_patch_generators[seed] = generator
+        self.scheduled_patch_announced_starts = set()
 
 
     def __image_gradient(self, images):
@@ -334,6 +377,89 @@ class Patchifier(nn.Module):
                 self.hybrid_switch_debug_printed = True
 
             self.hybrid_patch_frame_index += 1
+
+        elif centroid_sel_strat == 'SCHEDULED_FIXED_RANDOM':
+            if n != 1:
+                raise ValueError(
+                    "SCHEDULED_FIXED_RANDOM expects one input image per "
+                    "Patchifier call"
+                )
+            if not self.scheduled_patch_generators:
+                raise RuntimeError(
+                    "SCHEDULED_FIXED_RANDOM must be configured with "
+                    "set_scheduled_patch_seeds() before the first frame"
+                )
+
+            # Preserve the global CUDA RNG progression used by RANDOM and
+            # FIXED_RANDOM. These coordinates are deliberately discarded.
+            _dummy_x = torch.randint(
+                1, w-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+            _dummy_y = torch.randint(
+                1, h-1,
+                size=[n, patches_per_image],
+                device="cuda"
+            )
+
+            # Draw from every unique stream before selecting the active one.
+            # Stream advancement therefore depends only on the input-frame
+            # index, never on when a phase begins or ends.
+            draws = {}
+            for seed, generator in self.scheduled_patch_generators.items():
+                stream_x = torch.randint(
+                    1, w-1,
+                    size=[n, patches_per_image],
+                    device="cuda",
+                    generator=generator
+                )
+                stream_y = torch.randint(
+                    1, h-1,
+                    size=[n, patches_per_image],
+                    device="cuda",
+                    generator=generator
+                )
+                draws[seed] = (stream_x, stream_y)
+
+            frame_index = self.scheduled_patch_frame_index
+            phase_start, selected_seed = self.scheduled_patch_schedule[0]
+            for candidate_start, candidate_seed in self.scheduled_patch_schedule[1:]:
+                if frame_index < candidate_start:
+                    break
+                phase_start, selected_seed = candidate_start, candidate_seed
+            x, y = draws[selected_seed]
+
+            if phase_start not in self.scheduled_patch_announced_starts:
+                if frame_index == 0:
+                    schedule_text = ",".join(
+                        f"{start}:{seed}"
+                        for start, seed in self.scheduled_patch_schedule
+                    )
+                    print(
+                        "SCHEDULED_FIXED_RANDOM "
+                        f"schedule={schedule_text}"
+                    )
+                else:
+                    print(
+                        "SCHEDULED_FIXED_RANDOM switched to patch_seed "
+                        f"{selected_seed} at frame {frame_index}"
+                    )
+                print(
+                    f"SCHEDULED_FIXED_RANDOM frame {frame_index} "
+                    f"selected patch_seed: {selected_seed}"
+                )
+                print(
+                    "SCHEDULED_FIXED_RANDOM phase x:",
+                    x[0, :10].cpu().tolist()
+                )
+                print(
+                    "SCHEDULED_FIXED_RANDOM phase y:",
+                    y[0, :10].cpu().tolist()
+                )
+                self.scheduled_patch_announced_starts.add(phase_start)
+
+            self.scheduled_patch_frame_index += 1
 
         else:
             raise NotImplementedError(

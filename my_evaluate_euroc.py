@@ -26,6 +26,48 @@ import random
 
 SKIP = 0
 
+
+def parse_patch_seed_schedule(value):
+    """Parse ``START:SEED`` entries into an immutable Patch schedule."""
+    entries = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            raise ValueError(
+                "Patch seed schedule contains an empty entry; expected "
+                "START:SEED,START:SEED"
+            )
+        parts = item.split(":")
+        if len(parts) != 2:
+            raise ValueError(
+                f"Invalid Patch seed schedule entry {item!r}; expected START:SEED"
+            )
+        try:
+            start_frame, seed = (int(part.strip()) for part in parts)
+        except ValueError as error:
+            raise ValueError(
+                f"Invalid Patch seed schedule entry {item!r}; START and SEED "
+                "must be integers"
+            ) from error
+        entries.append((start_frame, seed))
+
+    if not entries:
+        raise ValueError("Patch seed schedule must not be empty")
+    if entries[0][0] != 0:
+        raise ValueError("Patch seed schedule must start at input frame 0")
+    starts = [start for start, _ in entries]
+    if any(start < 0 for start in starts):
+        raise ValueError("Patch seed schedule frames must be non-negative")
+    if any(current >= following for current, following in zip(starts, starts[1:])):
+        raise ValueError(
+            "Patch seed schedule start frames must be strictly increasing"
+        )
+    return tuple(entries)
+
+
+def format_patch_seed_schedule(schedule):
+    return ",".join(f"{start}:{seed}" for start, seed in schedule)
+
 def show_image(image, t=0):
     image = image.permute(1, 2, 0).cpu().numpy()
     cv2.imshow('image', image / 255.0)
@@ -44,6 +86,7 @@ def run(
     init_patch_seed=None,
     post_patch_seed=None,
     patch_switch_frame=65,
+    patch_seed_schedule=None,
     trace_logger=None,
 ):
     slam = None
@@ -90,6 +133,10 @@ def run(
                     init_patch_seed,
                     post_patch_seed,
                     patch_switch_frame,
+                )
+            elif cfg.CENTROID_SEL_STRAT == "SCHEDULED_FIXED_RANDOM":
+                slam.network.patchify.set_scheduled_patch_seeds(
+                    patch_seed_schedule
                 )
         
         with Timer("SLAM", enabled=False):
@@ -144,6 +191,16 @@ if __name__ == '__main__':
         type=int,
         default=65,
         help='DPVO input-frame index where HYBRID_FIXED_RANDOM switches streams'
+    )
+    parser.add_argument(
+        '--patch_seed_schedule',
+        type=parse_patch_seed_schedule,
+        default=None,
+        metavar='START:SEED,...',
+        help=(
+            'Frame-indexed Patch seed schedule for SCHEDULED_FIXED_RANDOM; '
+            'for example 0:17,65:16,69:17'
+        )
     )
     parser.add_argument(
         '--trace_dir',
@@ -220,8 +277,16 @@ if __name__ == '__main__':
     cfg.merge_from_list(args.opts)
 
     is_hybrid_patch_run = cfg.CENTROID_SEL_STRAT == "HYBRID_FIXED_RANDOM"
+    is_scheduled_patch_run = (
+        cfg.CENTROID_SEL_STRAT == "SCHEDULED_FIXED_RANDOM"
+    )
     hybrid_values = (args.init_patch_seed, args.post_patch_seed)
     if is_hybrid_patch_run:
+        if args.patch_seed_schedule is not None:
+            raise ValueError(
+                "--patch_seed_schedule is only valid with "
+                "CENTROID_SEL_STRAT SCHEDULED_FIXED_RANDOM"
+            )
         if any(value is None for value in hybrid_values):
             raise ValueError(
                 "HYBRID_FIXED_RANDOM requires --init_patch_seed and "
@@ -242,11 +307,30 @@ if __name__ == '__main__':
             f"postpatch{args.post_patch_seed}_"
             f"switch{args.patch_switch_frame}"
         )
+    elif is_scheduled_patch_run:
+        if args.patch_seed_schedule is None:
+            raise ValueError(
+                "SCHEDULED_FIXED_RANDOM requires --patch_seed_schedule"
+            )
+        if any(value is not None for value in hybrid_values):
+            raise ValueError(
+                "--init_patch_seed/--post_patch_seed are only valid with "
+                "CENTROID_SEL_STRAT HYBRID_FIXED_RANDOM"
+            )
+        schedule_text = format_patch_seed_schedule(args.patch_seed_schedule)
+        print(f"Patch seed schedule: {schedule_text}")
+        patch_label = f"patch_seed_schedule={schedule_text}"
+        patch_tag = "patchschedule" + schedule_text.replace(":", "s").replace(",", "_")
     else:
         if any(value is not None for value in hybrid_values):
             raise ValueError(
                 "--init_patch_seed/--post_patch_seed are only valid with "
                 "CENTROID_SEL_STRAT HYBRID_FIXED_RANDOM"
+            )
+        if args.patch_seed_schedule is not None:
+            raise ValueError(
+                "--patch_seed_schedule is only valid with "
+                "CENTROID_SEL_STRAT SCHEDULED_FIXED_RANDOM"
             )
         print(f"Patch seed: {args.patch_seed}")
         patch_label = f"patch_seed={args.patch_seed}"
@@ -308,12 +392,21 @@ if __name__ == '__main__':
                     "git_tracked_files_dirty": git_tracked_files_dirty,
                     "global_seed": args.seed,
                     "patch_seed": (
-                        None if is_hybrid_patch_run else args.patch_seed
+                        args.patch_seed
+                        if not (is_hybrid_patch_run or is_scheduled_patch_run)
+                        else None
                     ),
                     "init_patch_seed": args.init_patch_seed,
                     "post_patch_seed": args.post_patch_seed,
                     "patch_switch_frame": (
                         args.patch_switch_frame if is_hybrid_patch_run else None
+                    ),
+                    "patch_seed_schedule": (
+                        [
+                            {"start_frame": start, "seed": seed}
+                            for start, seed in args.patch_seed_schedule
+                        ]
+                        if is_scheduled_patch_run else None
                     ),
                     "stride": args.stride,
                     "backend_thresh": args.backend_thresh,
@@ -363,6 +456,7 @@ if __name__ == '__main__':
                 init_patch_seed=args.init_patch_seed,
                 post_patch_seed=args.post_patch_seed,
                 patch_switch_frame=args.patch_switch_frame,
+                patch_seed_schedule=args.patch_seed_schedule,
                 trace_logger=trace_logger,
             )
 
