@@ -573,10 +573,10 @@ class DPVO:
         source_input_frame = self.pg.tstamps_[ii_cpu].copy()
         target_input_frame = self.pg.tstamps_[jj_cpu].copy()
 
-        weighted_post_residual = (
+        raw_confidence_weighted_post_residual_mean = (
             edge_confidence * post_residual_norm
         ).sum() / confidence_sum.clamp_min(1e-12)
-        calibrated_weighted_post_residual = (
+        effective_confidence_weighted_post_residual_mean = (
             effective_edge_confidence * post_residual_norm
         ).sum() / effective_confidence_sum.clamp_min(1e-12)
 
@@ -640,7 +640,12 @@ class DPVO:
             "target": target_values,
             "pre_residual_norm": pre_residual_norm,
             "post_residual_norm": post_residual_norm,
-            "weighted_post_residual": edge_confidence * post_residual_norm,
+            "raw_confidence_times_post_residual": (
+                edge_confidence * post_residual_norm
+            ),
+            "effective_confidence_times_post_residual": (
+                effective_edge_confidence * post_residual_norm
+            ),
             "in_bounds_before": in_bounds_before,
             "in_bounds_after": in_bounds_after,
             "valid_depth_before": valid_depth_before,
@@ -727,9 +732,11 @@ class DPVO:
             "low_weight_fraction_010": (edge_confidence < 0.10).float().mean(),
             "low_weight_fraction_025": (edge_confidence < 0.25).float().mean(),
             "low_weight_fraction_050": (edge_confidence < 0.50).float().mean(),
-            "weighted_post_residual_mean": weighted_post_residual,
-            "calibrated_weighted_post_residual_mean": (
-                calibrated_weighted_post_residual
+            "raw_confidence_weighted_post_residual_mean": (
+                raw_confidence_weighted_post_residual_mean
+            ),
+            "effective_confidence_weighted_post_residual_mean": (
+                effective_confidence_weighted_post_residual_mean
             ),
             "spatial_covariance_min_eigenvalue": spatial_eigenvalues[0],
             "spatial_covariance_max_eigenvalue": spatial_eigenvalues[-1],

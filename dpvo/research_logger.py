@@ -191,7 +191,15 @@ class PatchTraceLogger:
 
         metrics: Dict[str, Any] = dict(update_data or {})
         for name, values in edge_arrays.items():
-            metrics.update(self._summarize_edge_values(name, values))
+            summaries = self._summarize_edge_values(name, values)
+            collisions = sorted(set(metrics).intersection(summaries))
+            if collisions:
+                raise ValueError(
+                    "Mechanism metric name collision between explicit update "
+                    "data and automatic edge summaries: "
+                    + ", ".join(collisions)
+                )
+            metrics.update(summaries)
 
         for name, value in tuple(metrics.items()):
             array = self._as_numpy(value)
