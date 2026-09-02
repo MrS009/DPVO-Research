@@ -24,6 +24,7 @@ def calibrate_correlation_weights(
     strength: float,
     epsilon: float,
     min_scale: float,
+    preserve_total: bool = False,
 ):
     """Softly suppress weights that are large relative to correlation evidence.
 
@@ -37,8 +38,12 @@ def calibrate_correlation_weights(
 
         scale = clamp(1 / (1 + strength * R), min=min_scale, max=1).
 
-    The common edge scale preserves the network's x/y anisotropy.  A strength
-    of zero is an exact no-op apart from conversion to float32.
+    When ``preserve_total`` is enabled, all scaled weights in each batch item
+    are multiplied by one common normalization factor so their sum matches the
+    raw network-weight sum. This changes relative edge influence without
+    changing the total confidence supplied to bundle adjustment. The common
+    factors preserve the network's x/y anisotropy. A strength of zero is an
+    exact no-op apart from conversion to float32.
     """
     validate_calibration_parameters(strength, epsilon, min_scale)
     if corr.ndim < 2 or weight.ndim < 2:
@@ -73,7 +78,39 @@ def calibrate_correlation_weights(
     overconfidence_risk = raw_confidence / (corr_concentration + epsilon)
     calibration_scale = 1.0 / (1.0 + strength * overconfidence_risk)
     calibration_scale = calibration_scale.clamp(min=min_scale, max=1.0)
-    calibrated_weight = finite_weight * calibration_scale.unsqueeze(-1)
+    pre_normalization_weight = finite_weight * calibration_scale.unsqueeze(-1)
+
+    # Weight has shape [batch, edge, xy] during DPVO inference. Summing the
+    # last two axes preserves confidence independently for every batch item;
+    # the same code also supports an unbatched [edge, xy] tensor.
+    reduction_dims = (-2, -1)
+    raw_weight_sum = finite_weight.sum(dim=reduction_dims, keepdim=True)
+    pre_normalization_weight_sum = pre_normalization_weight.sum(
+        dim=reduction_dims, keepdim=True
+    )
+    normalization_factor = torch.ones_like(raw_weight_sum)
+    if preserve_total:
+        positive_total = raw_weight_sum > 0.0
+        safe_denominator = pre_normalization_weight_sum.clamp_min(
+            torch.finfo(pre_normalization_weight.dtype).tiny
+        )
+        normalization_factor = torch.where(
+            positive_total,
+            raw_weight_sum / safe_denominator,
+            normalization_factor,
+        )
+
+    calibrated_weight = pre_normalization_weight * normalization_factor
+    calibrated_weight_sum = calibrated_weight.sum(
+        dim=reduction_dims, keepdim=True
+    )
+    preservation_ratio = torch.where(
+        raw_weight_sum > 0.0,
+        calibrated_weight_sum / raw_weight_sum.clamp_min(
+            torch.finfo(calibrated_weight.dtype).tiny
+        ),
+        torch.ones_like(calibrated_weight_sum),
+    )
 
     diagnostics = {
         "corr_abs_mean": corr_abs_mean,
@@ -83,6 +120,17 @@ def calibrate_correlation_weights(
         "overconfidence_risk": overconfidence_risk,
         "calibration_scale": calibration_scale,
         "raw_confidence": raw_confidence,
+        "pre_normalization_confidence": pre_normalization_weight.mean(dim=-1),
         "calibrated_confidence": calibrated_weight.mean(dim=-1),
+        "normalization_factor": normalization_factor.squeeze(-1).squeeze(-1),
+        "raw_weight_sum": raw_weight_sum.squeeze(-1).squeeze(-1),
+        "pre_normalization_weight_sum": (
+            pre_normalization_weight_sum.squeeze(-1).squeeze(-1)
+        ),
+        "calibrated_weight_sum": calibrated_weight_sum.squeeze(-1).squeeze(-1),
+        "total_preservation_ratio": preservation_ratio.squeeze(-1).squeeze(-1),
+        "total_preservation_abs_error": (
+            calibrated_weight_sum - raw_weight_sum
+        ).abs().squeeze(-1).squeeze(-1),
     }
     return calibrated_weight, diagnostics

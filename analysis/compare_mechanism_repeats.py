@@ -57,6 +57,7 @@ def validate_repeat_metadata(baseline, current, role):
         "corr_weight_calibration_eps",
         "corr_weight_calibration_min_scale",
         "corr_weight_calibration_start_frame",
+        "corr_weight_calibration_preserve_total",
         "mechanism_trace_start",
         "mechanism_trace_end",
         "git_branch",

@@ -24,5 +24,7 @@ CORR_WEIGHT_CALIBRATION_EPS: 0.001
 CORR_WEIGHT_CALIBRATION_MIN_SCALE: 0.10
 # Input-frame index at which the intervention starts (65 for the swap experiment).
 CORR_WEIGHT_CALIBRATION_START_FRAME: 0
+# Keep the per-update BA confidence sum unchanged after relative reweighting.
+CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL: False
 
 CENTROID_SEL_STRAT: 'RANDOM'

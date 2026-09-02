@@ -335,6 +335,9 @@ if __name__ == '__main__':
                     "corr_weight_calibration_start_frame": int(
                         cfg.CORR_WEIGHT_CALIBRATION_START_FRAME
                     ),
+                    "corr_weight_calibration_preserve_total": bool(
+                        cfg.CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL
+                    ),
                     "mechanism_trace_start": args.mechanism_trace_start,
                     "mechanism_trace_end": args.mechanism_trace_end,
                 },

@@ -449,6 +449,18 @@ class DPVO:
             "overconfidence_risk"
         ][0].float()
         calibration_scale = calibration_diagnostics["calibration_scale"][0].float()
+        pre_normalization_confidence = calibration_diagnostics[
+            "pre_normalization_confidence"
+        ][0].float()
+        calibration_normalization_factor = calibration_diagnostics[
+            "normalization_factor"
+        ][0].float()
+        calibration_total_preservation_ratio = calibration_diagnostics[
+            "total_preservation_ratio"
+        ][0].float()
+        calibration_total_preservation_abs_error = calibration_diagnostics[
+            "total_preservation_abs_error"
+        ][0].float()
         pose_jacobian_i = pose_jacobian_i[0].float()
         pose_jacobian_j = pose_jacobian_j[0].float()
         depth_jacobian = depth_jacobian[0].float()
@@ -507,7 +519,13 @@ class DPVO:
         rotation_update = 2.0 * torch.acos(quaternion_dot)
 
         confidence_sum = edge_confidence.sum()
+        pre_normalization_confidence_sum = pre_normalization_confidence.sum()
         effective_confidence_sum = effective_edge_confidence.sum()
+        effective_relative_scale = torch.where(
+            edge_confidence > 1e-12,
+            effective_edge_confidence / edge_confidence,
+            torch.ones_like(effective_edge_confidence),
+        )
         effective_support = confidence_sum.square() / (
             edge_confidence.square().sum() + 1e-12
         )
@@ -608,6 +626,8 @@ class DPVO:
             "confidence_over_corr": confidence_over_corr,
             "overconfidence_risk": overconfidence_risk,
             "calibration_scale": calibration_scale,
+            "pre_normalization_confidence": pre_normalization_confidence,
+            "effective_relative_scale": effective_relative_scale,
             "pose_jacobian_i_norm": pose_jacobian_i.norm(dim=(-2, -1)),
             "pose_jacobian_j_norm": pose_jacobian_j.norm(dim=(-2, -1)),
             "depth_jacobian_norm": depth_jacobian.norm(dim=(-2, -1)),
@@ -637,7 +657,27 @@ class DPVO:
                 if calibration_active
                 else 0.0
             ),
+            "calibration_preserve_total_active": bool(
+                calibration_active
+                and self.cfg.CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL
+            ),
+            "calibration_normalization_factor": (
+                calibration_normalization_factor
+            ),
+            "calibration_total_preservation_ratio": (
+                calibration_total_preservation_ratio
+            ),
+            "calibration_total_preservation_abs_error": (
+                calibration_total_preservation_abs_error
+            ),
             "confidence_sum": confidence_sum,
+            "pre_normalization_confidence_sum": (
+                pre_normalization_confidence_sum
+            ),
+            "pre_normalization_confidence_sum_ratio": (
+                pre_normalization_confidence_sum
+                / confidence_sum.clamp_min(1e-12)
+            ),
             "effective_confidence_sum": effective_confidence_sum,
             "effective_confidence_sum_ratio": (
                 effective_confidence_sum / confidence_sum.clamp_min(1e-12)
@@ -663,6 +703,12 @@ class DPVO:
             "calibration_min_scale_fraction": (
                 calibration_scale
                 <= float(self.cfg.CORR_WEIGHT_CALIBRATION_MIN_SCALE) + 1e-6
+            ).float().mean(),
+            "effective_downweighted_fraction": (
+                effective_relative_scale < 1.0 - 1e-6
+            ).float().mean(),
+            "effective_upweighted_fraction": (
+                effective_relative_scale > 1.0 + 1e-6
             ).float().mean(),
             "num_unique_patches": unique_patches.numel(),
             "patch_effective_support": patch_effective_support,
@@ -766,6 +812,10 @@ class DPVO:
                     strength=applied_strength,
                     epsilon=float(self.cfg.CORR_WEIGHT_CALIBRATION_EPS),
                     min_scale=float(self.cfg.CORR_WEIGHT_CALIBRATION_MIN_SCALE),
+                    preserve_total=bool(
+                        calibration_active
+                        and self.cfg.CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL
+                    ),
                 )
             else:
                 weight = raw_weight
