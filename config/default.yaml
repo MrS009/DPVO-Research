@@ -16,4 +16,13 @@ MOTION_DAMPING: 0.5
 # maybe use mixed precision for inference
 MIXED_PRECISION: True
 
+# Correlation-aware calibration of learned edge confidence before BA.
+# scale = clamp(1 / (1 + strength * overconfidence_risk), min_scale, 1)
+CORR_WEIGHT_CALIBRATION: False
+CORR_WEIGHT_CALIBRATION_STRENGTH: 0.05
+CORR_WEIGHT_CALIBRATION_EPS: 0.001
+CORR_WEIGHT_CALIBRATION_MIN_SCALE: 0.10
+# Input-frame index at which the intervention starts (65 for the swap experiment).
+CORR_WEIGHT_CALIBRATION_START_FRAME: 0
+
 CENTROID_SEL_STRAT: 'RANDOM'

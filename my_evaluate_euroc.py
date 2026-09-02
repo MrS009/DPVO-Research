@@ -320,6 +320,21 @@ if __name__ == '__main__':
                     "centroid_selection_strategy": cfg.CENTROID_SEL_STRAT,
                     "mixed_precision": bool(cfg.MIXED_PRECISION),
                     "patches_per_frame": int(cfg.PATCHES_PER_FRAME),
+                    "corr_weight_calibration": bool(
+                        cfg.CORR_WEIGHT_CALIBRATION
+                    ),
+                    "corr_weight_calibration_strength": float(
+                        cfg.CORR_WEIGHT_CALIBRATION_STRENGTH
+                    ),
+                    "corr_weight_calibration_eps": float(
+                        cfg.CORR_WEIGHT_CALIBRATION_EPS
+                    ),
+                    "corr_weight_calibration_min_scale": float(
+                        cfg.CORR_WEIGHT_CALIBRATION_MIN_SCALE
+                    ),
+                    "corr_weight_calibration_start_frame": int(
+                        cfg.CORR_WEIGHT_CALIBRATION_START_FRAME
+                    ),
                     "mechanism_trace_start": args.mechanism_trace_start,
                     "mechanism_trace_end": args.mechanism_trace_end,
                 },

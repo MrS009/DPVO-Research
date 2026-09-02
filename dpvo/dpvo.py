@@ -5,6 +5,10 @@ import torch.nn.functional as F
 
 from . import altcorr, fastba, lietorch
 from . import projective_ops as pops
+from .confidence_calibration import (
+    calibrate_correlation_weights,
+    validate_calibration_parameters,
+)
 from .lietorch import SE3
 from .net import VONet
 from .patchgraph import PatchGraph
@@ -22,6 +26,13 @@ class DPVO:
     def __init__(self, cfg, network, ht=480, wd=640, viz=False, trace_logger=None):
         self.cfg = cfg
         self.trace_logger = trace_logger
+        validate_calibration_parameters(
+            float(self.cfg.CORR_WEIGHT_CALIBRATION_STRENGTH),
+            float(self.cfg.CORR_WEIGHT_CALIBRATION_EPS),
+            float(self.cfg.CORR_WEIGHT_CALIBRATION_MIN_SCALE),
+        )
+        if int(self.cfg.CORR_WEIGHT_CALIBRATION_START_FRAME) < 0:
+            raise ValueError("Calibration start frame must be non-negative")
         self.load_weights(network)
         self.is_initialized = False
         self.enable_timing = False
@@ -372,6 +383,9 @@ class DPVO:
         corr,
         delta,
         weight,
+        effective_weight,
+        calibration_diagnostics,
+        calibration_active,
         target,
         ii,
         jj,
@@ -414,12 +428,27 @@ class DPVO:
         corr_level1_top2 = torch.topk(corr_level1, k=2, dim=-1).values
 
         weight_values = weight[0].float()
+        effective_weight_values = effective_weight[0].float()
         delta_values = delta[0].float()
         target_values = target[0].float()
         finite_weight = torch.nan_to_num(
             weight_values, nan=0.0, posinf=0.0, neginf=0.0
         ).clamp_min(0.0)
+        finite_effective_weight = torch.nan_to_num(
+            effective_weight_values, nan=0.0, posinf=0.0, neginf=0.0
+        ).clamp_min(0.0)
         edge_confidence = finite_weight.mean(dim=-1)
+        effective_edge_confidence = finite_effective_weight.mean(dim=-1)
+        corr_abs_mean = calibration_diagnostics["corr_abs_mean"][0].float()
+        corr_entropy = calibration_diagnostics["corr_entropy"][0].float()
+        corr_concentration = calibration_diagnostics["corr_concentration"][0].float()
+        confidence_over_corr = calibration_diagnostics[
+            "confidence_over_corr"
+        ][0].float()
+        overconfidence_risk = calibration_diagnostics[
+            "overconfidence_risk"
+        ][0].float()
+        calibration_scale = calibration_diagnostics["calibration_scale"][0].float()
         pose_jacobian_i = pose_jacobian_i[0].float()
         pose_jacobian_j = pose_jacobian_j[0].float()
         depth_jacobian = depth_jacobian[0].float()
@@ -478,8 +507,12 @@ class DPVO:
         rotation_update = 2.0 * torch.acos(quaternion_dot)
 
         confidence_sum = edge_confidence.sum()
+        effective_confidence_sum = effective_edge_confidence.sum()
         effective_support = confidence_sum.square() / (
             edge_confidence.square().sum() + 1e-12
+        )
+        calibrated_effective_support = effective_confidence_sum.square() / (
+            effective_edge_confidence.square().sum() + 1e-12
         )
 
         spatial_weight = edge_confidence / confidence_sum.clamp_min(1e-12)
@@ -525,6 +558,9 @@ class DPVO:
         weighted_post_residual = (
             edge_confidence * post_residual_norm
         ).sum() / confidence_sum.clamp_min(1e-12)
+        calibrated_weighted_post_residual = (
+            effective_edge_confidence * post_residual_norm
+        ).sum() / effective_confidence_sum.clamp_min(1e-12)
 
         edge_data = {
             "ii": ii,
@@ -543,10 +579,10 @@ class DPVO:
             "disparity_relative_change": disparity_relative_change,
             "corr_mean": corr_values.mean(dim=-1),
             "corr_std": corr_values.std(dim=-1, unbiased=False),
-            "corr_abs_mean": corr_values.abs().mean(dim=-1),
+            "corr_abs_mean": corr_abs_mean,
             "corr_peak": corr_top2[:, 0],
             "corr_peak_margin": corr_top2[:, 0] - corr_top2[:, 1],
-            "corr_entropy": self._trace_normalized_entropy(corr_values),
+            "corr_entropy": corr_entropy,
             "corr_level0_peak": corr_level0_top2[:, 0],
             "corr_level0_peak_margin": (
                 corr_level0_top2[:, 0] - corr_level0_top2[:, 1]
@@ -564,6 +600,14 @@ class DPVO:
             "weight_y": weight_values[:, 1],
             "weight_mean": edge_confidence,
             "weight_min": weight_values.min(dim=-1).values,
+            "effective_weight_x": effective_weight_values[:, 0],
+            "effective_weight_y": effective_weight_values[:, 1],
+            "effective_weight_mean": effective_edge_confidence,
+            "effective_weight_min": effective_weight_values.min(dim=-1).values,
+            "corr_concentration": corr_concentration,
+            "confidence_over_corr": confidence_over_corr,
+            "overconfidence_risk": overconfidence_risk,
+            "calibration_scale": calibration_scale,
             "pose_jacobian_i_norm": pose_jacobian_i.norm(dim=(-2, -1)),
             "pose_jacobian_j_norm": pose_jacobian_j.norm(dim=(-2, -1)),
             "depth_jacobian_norm": depth_jacobian.norm(dim=(-2, -1)),
@@ -587,9 +631,39 @@ class DPVO:
             "geometric_flow_after": (coords_after_center - patch_xy).norm(dim=-1),
         }
         update_data = {
+            "calibration_active": bool(calibration_active),
+            "calibration_strength_applied": (
+                float(self.cfg.CORR_WEIGHT_CALIBRATION_STRENGTH)
+                if calibration_active
+                else 0.0
+            ),
             "confidence_sum": confidence_sum,
+            "effective_confidence_sum": effective_confidence_sum,
+            "effective_confidence_sum_ratio": (
+                effective_confidence_sum / confidence_sum.clamp_min(1e-12)
+            ),
             "effective_support": effective_support,
             "effective_support_ratio": effective_support / max(num_edges, 1),
+            "calibrated_effective_support": calibrated_effective_support,
+            "calibrated_effective_support_ratio": (
+                calibrated_effective_support / max(num_edges, 1)
+            ),
+            "calibration_affected_fraction": (
+                calibration_scale < 1.0 - 1e-6
+            ).float().mean(),
+            "calibration_scale_below_099_fraction": (
+                calibration_scale < 0.99
+            ).float().mean(),
+            "calibration_scale_below_090_fraction": (
+                calibration_scale < 0.90
+            ).float().mean(),
+            "calibration_scale_below_075_fraction": (
+                calibration_scale < 0.75
+            ).float().mean(),
+            "calibration_min_scale_fraction": (
+                calibration_scale
+                <= float(self.cfg.CORR_WEIGHT_CALIBRATION_MIN_SCALE) + 1e-6
+            ).float().mean(),
             "num_unique_patches": unique_patches.numel(),
             "patch_effective_support": patch_effective_support,
             "patch_effective_support_ratio": (
@@ -608,6 +682,9 @@ class DPVO:
             "low_weight_fraction_025": (edge_confidence < 0.25).float().mean(),
             "low_weight_fraction_050": (edge_confidence < 0.50).float().mean(),
             "weighted_post_residual_mean": weighted_post_residual,
+            "calibrated_weighted_post_residual_mean": (
+                calibrated_weighted_post_residual
+            ),
             "spatial_covariance_min_eigenvalue": spatial_eigenvalues[0],
             "spatial_covariance_max_eigenvalue": spatial_eigenvalues[-1],
             "spatial_covariance_eigenvalue_ratio": (
@@ -669,7 +746,29 @@ class DPVO:
                     self.network.update(self.pg.net, ctx, corr, None, self.pg.ii, self.pg.jj, self.pg.kk)
 
             lmbda = torch.as_tensor([1e-4], device="cuda")
-            weight = weight.float()
+            # Preserve the network output for diagnostics; only the effective
+            # weight below is stored in the graph and passed to bundle adjustment.
+            raw_weight = weight.float()
+            calibration_diagnostics = None
+            calibration_active = bool(
+                self.cfg.CORR_WEIGHT_CALIBRATION
+                and frame_id >= int(self.cfg.CORR_WEIGHT_CALIBRATION_START_FRAME)
+            )
+            if calibration_active or trace_mechanism:
+                applied_strength = (
+                    float(self.cfg.CORR_WEIGHT_CALIBRATION_STRENGTH)
+                    if calibration_active
+                    else 0.0
+                )
+                weight, calibration_diagnostics = calibrate_correlation_weights(
+                    corr,
+                    raw_weight,
+                    strength=applied_strength,
+                    epsilon=float(self.cfg.CORR_WEIGHT_CALIBRATION_EPS),
+                    min_scale=float(self.cfg.CORR_WEIGHT_CALIBRATION_MIN_SCALE),
+                )
+            else:
+                weight = raw_weight
             target = coords[...,self.P//2,self.P//2] + delta.float()
 
         self.pg.target = target
@@ -692,7 +791,10 @@ class DPVO:
                 "coords_before": coords,
                 "corr": corr,
                 "delta": delta,
-                "weight": weight,
+                "weight": raw_weight,
+                "effective_weight": weight,
+                "calibration_diagnostics": calibration_diagnostics,
+                "calibration_active": calibration_active,
                 "target": target,
                 "ii": self.pg.ii.detach().clone(),
                 "jj": self.pg.jj.detach().clone(),

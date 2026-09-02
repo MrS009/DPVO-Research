@@ -24,6 +24,14 @@ _C.MOTION_DAMPING = 0.5
 
 _C.MIXED_PRECISION = True
 
+# Correlation-aware calibration of the learned edge weights before BA.
+# Disabled by default so existing DPVO behavior is unchanged.
+_C.CORR_WEIGHT_CALIBRATION = False
+_C.CORR_WEIGHT_CALIBRATION_STRENGTH = 0.05
+_C.CORR_WEIGHT_CALIBRATION_EPS = 1e-3
+_C.CORR_WEIGHT_CALIBRATION_MIN_SCALE = 0.10
+_C.CORR_WEIGHT_CALIBRATION_START_FRAME = 0
+
 # Loop closure
 _C.LOOP_CLOSURE = False
 _C.BACKEND_THRESH = 64.0
