@@ -27,4 +27,13 @@ CORR_WEIGHT_CALIBRATION_START_FRAME: 0
 # Keep the per-update BA confidence sum unchanged after relative reweighting.
 CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL: False
 
+# Training-free maturity gate for newly created source-Patch cohorts.
+# With these defaults, graph ages 0/1/2/3+ use 0.25/0.50/0.75/1.00 of the
+# learned weight. Disabled by default to preserve the original DPVO path.
+PATCH_COHORT_GATING: False
+PATCH_COHORT_GATING_MODE: 'AGE_RAMP'
+PATCH_COHORT_GATING_WARMUP_UPDATES: 3
+PATCH_COHORT_GATING_INITIAL_SCALE: 0.25
+PATCH_COHORT_GATING_START_FRAME: 0
+
 CENTROID_SEL_STRAT: 'RANDOM'

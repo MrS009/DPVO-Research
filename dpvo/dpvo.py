@@ -9,6 +9,10 @@ from .confidence_calibration import (
     calibrate_correlation_weights,
     validate_calibration_parameters,
 )
+from .cohort_gating import (
+    gate_patch_cohort_weights,
+    validate_cohort_gating_parameters,
+)
 from .lietorch import SE3
 from .net import VONet
 from .patchgraph import PatchGraph
@@ -33,8 +37,17 @@ class DPVO:
         )
         if int(self.cfg.CORR_WEIGHT_CALIBRATION_START_FRAME) < 0:
             raise ValueError("Calibration start frame must be non-negative")
+        validate_cohort_gating_parameters(
+            self.cfg.PATCH_COHORT_GATING_MODE,
+            int(self.cfg.PATCH_COHORT_GATING_WARMUP_UPDATES),
+            float(self.cfg.PATCH_COHORT_GATING_INITIAL_SCALE),
+            int(self.cfg.PATCH_COHORT_GATING_START_FRAME),
+        )
         self.load_weights(network)
         self.is_initialized = False
+        # ``is_initialized`` becomes true before DPVO's 12 bootstrap updates.
+        # Keep a separate flag so the intervention cannot alter initialization.
+        self._bootstrap_optimization_active = False
         self.enable_timing = False
         torch.set_num_threads(2)
 
@@ -383,9 +396,12 @@ class DPVO:
         corr,
         delta,
         weight,
+        pre_cohort_weight,
         effective_weight,
         calibration_diagnostics,
         calibration_active,
+        cohort_diagnostics,
+        cohort_gating_active,
         target,
         ii,
         jj,
@@ -428,6 +444,7 @@ class DPVO:
         corr_level1_top2 = torch.topk(corr_level1, k=2, dim=-1).values
 
         weight_values = weight[0].float()
+        pre_cohort_weight_values = pre_cohort_weight[0].float()
         effective_weight_values = effective_weight[0].float()
         delta_values = delta[0].float()
         target_values = target[0].float()
@@ -438,6 +455,9 @@ class DPVO:
             effective_weight_values, nan=0.0, posinf=0.0, neginf=0.0
         ).clamp_min(0.0)
         edge_confidence = finite_weight.mean(dim=-1)
+        pre_cohort_edge_confidence = torch.nan_to_num(
+            pre_cohort_weight_values, nan=0.0, posinf=0.0, neginf=0.0
+        ).clamp_min(0.0).mean(dim=-1)
         effective_edge_confidence = finite_effective_weight.mean(dim=-1)
         corr_abs_mean = calibration_diagnostics["corr_abs_mean"][0].float()
         corr_entropy = calibration_diagnostics["corr_entropy"][0].float()
@@ -461,6 +481,8 @@ class DPVO:
         calibration_total_preservation_abs_error = calibration_diagnostics[
             "total_preservation_abs_error"
         ][0].float()
+        cohort_age = cohort_diagnostics["cohort_age"].float()
+        cohort_gate_scale = cohort_diagnostics["cohort_gate_scale"].float()
         pose_jacobian_i = pose_jacobian_i[0].float()
         pose_jacobian_j = pose_jacobian_j[0].float()
         depth_jacobian = depth_jacobian[0].float()
@@ -555,6 +577,15 @@ class DPVO:
         pose_information_eigenvalues = torch.linalg.eigvalsh(
             pose_information
         ).clamp_min(0.0)
+        effective_pose_information = torch.einsum(
+            "eai,ea,eaj->ij",
+            finite_pose_jacobian_j,
+            finite_effective_weight,
+            finite_pose_jacobian_j,
+        ) / max(num_edges, 1)
+        effective_pose_information_eigenvalues = torch.linalg.eigvalsh(
+            effective_pose_information
+        ).clamp_min(0.0)
 
         unique_patches, patch_inverse = torch.unique(kk, return_inverse=True)
         patch_confidence_sum = torch.zeros(
@@ -588,6 +619,8 @@ class DPVO:
             "target_input_frame": target_input_frame,
             "patch_index": kk.remainder(self.M),
             "patch_age": (self.n - 1 - ii).float(),
+            "cohort_age": cohort_age,
+            "cohort_gate_scale": cohort_gate_scale,
             "temporal_gap": (jj - ii).abs().float(),
             "patch_x": patch_xy[:, 0],
             "patch_y": patch_xy[:, 1],
@@ -618,6 +651,9 @@ class DPVO:
             "weight_y": weight_values[:, 1],
             "weight_mean": edge_confidence,
             "weight_min": weight_values.min(dim=-1).values,
+            "pre_cohort_weight_x": pre_cohort_weight_values[:, 0],
+            "pre_cohort_weight_y": pre_cohort_weight_values[:, 1],
+            "pre_cohort_weight_mean": pre_cohort_edge_confidence,
             "effective_weight_x": effective_weight_values[:, 0],
             "effective_weight_y": effective_weight_values[:, 1],
             "effective_weight_mean": effective_edge_confidence,
@@ -633,6 +669,10 @@ class DPVO:
             "depth_jacobian_norm": depth_jacobian.norm(dim=(-2, -1)),
             "pose_information_trace": (
                 finite_weight
+                * finite_pose_jacobian_j.square().sum(dim=-1)
+            ).sum(dim=-1),
+            "effective_pose_information_trace": (
+                finite_effective_weight
                 * finite_pose_jacobian_j.square().sum(dim=-1)
             ).sum(dim=-1),
             "coords_before": coords_before_center,
@@ -666,6 +706,17 @@ class DPVO:
                 calibration_active
                 and self.cfg.CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL
             ),
+            "cohort_gating_active": bool(cohort_gating_active),
+            "cohort_gating_warmup_updates": (
+                int(self.cfg.PATCH_COHORT_GATING_WARMUP_UPDATES)
+                if cohort_gating_active
+                else 0
+            ),
+            "cohort_gating_initial_scale": (
+                float(self.cfg.PATCH_COHORT_GATING_INITIAL_SCALE)
+                if cohort_gating_active
+                else 1.0
+            ),
             "calibration_normalization_factor": (
                 calibration_normalization_factor
             ),
@@ -684,6 +735,16 @@ class DPVO:
                 / confidence_sum.clamp_min(1e-12)
             ),
             "effective_confidence_sum": effective_confidence_sum,
+            "pre_cohort_confidence_sum": pre_cohort_edge_confidence.sum(),
+            "cohort_suppressed_confidence_sum": (
+                pre_cohort_edge_confidence - effective_edge_confidence
+            ).clamp_min(0.0).sum(),
+            "cohort_suppressed_confidence_fraction": (
+                (pre_cohort_edge_confidence - effective_edge_confidence)
+                .clamp_min(0.0)
+                .sum()
+                / pre_cohort_edge_confidence.sum().clamp_min(1e-12)
+            ),
             "effective_confidence_sum_ratio": (
                 effective_confidence_sum / confidence_sum.clamp_min(1e-12)
             ),
@@ -751,6 +812,19 @@ class DPVO:
                 / pose_information_eigenvalues[-1].clamp_min(1e-12)
             ),
             "pose_information_trace": torch.trace(pose_information),
+            "effective_pose_information_min_eigenvalue": (
+                effective_pose_information_eigenvalues[0]
+            ),
+            "effective_pose_information_max_eigenvalue": (
+                effective_pose_information_eigenvalues[-1]
+            ),
+            "effective_pose_information_eigenvalue_ratio": (
+                effective_pose_information_eigenvalues[0]
+                / effective_pose_information_eigenvalues[-1].clamp_min(1e-12)
+            ),
+            "effective_pose_information_trace": torch.trace(
+                effective_pose_information
+            ),
             "pose_translation_update_median": self._trace_quantile(
                 translation_update, 0.50
             ),
@@ -826,6 +900,34 @@ class DPVO:
                 )
             else:
                 weight = raw_weight
+
+            # The cohort gate is deliberately applied after any legacy
+            # calibration and immediately before BA. It changes neither Patch
+            # sampling nor the network's recurrent matching update.
+            pre_cohort_weight = weight
+            cohort_gating_active = bool(
+                self.cfg.PATCH_COHORT_GATING
+                and self.is_initialized
+                and not self._bootstrap_optimization_active
+                and frame_id >= int(self.cfg.PATCH_COHORT_GATING_START_FRAME)
+            )
+            cohort_diagnostics = None
+            if cohort_gating_active or trace_mechanism:
+                weight, cohort_diagnostics = gate_patch_cohort_weights(
+                    pre_cohort_weight,
+                    self.pg.ii,
+                    current_graph_frame=self.n - 1,
+                    enabled=cohort_gating_active,
+                    mode=self.cfg.PATCH_COHORT_GATING_MODE,
+                    warmup_updates=int(
+                        self.cfg.PATCH_COHORT_GATING_WARMUP_UPDATES
+                    ),
+                    initial_scale=float(
+                        self.cfg.PATCH_COHORT_GATING_INITIAL_SCALE
+                    ),
+                )
+            else:
+                weight = pre_cohort_weight
             target = coords[...,self.P//2,self.P//2] + delta.float()
 
         self.pg.target = target
@@ -849,9 +951,12 @@ class DPVO:
                 "corr": corr,
                 "delta": delta,
                 "weight": raw_weight,
+                "pre_cohort_weight": pre_cohort_weight,
                 "effective_weight": weight,
                 "calibration_diagnostics": calibration_diagnostics,
                 "calibration_active": calibration_active,
+                "cohort_diagnostics": cohort_diagnostics,
+                "cohort_gating_active": cohort_gating_active,
                 "target": target,
                 "ii": self.pg.ii.detach().clone(),
                 "jj": self.pg.jj.detach().clone(),
@@ -1023,9 +1128,12 @@ class DPVO:
 
         if self.n == 8 and not self.is_initialized:
             self.is_initialized = True
-
-            for itr in range(12):
-                self.update()
+            self._bootstrap_optimization_active = True
+            try:
+                for itr in range(12):
+                    self.update()
+            finally:
+                self._bootstrap_optimization_active = False
 
         elif self.is_initialized:
             self.update()

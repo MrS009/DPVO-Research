@@ -431,6 +431,19 @@ if __name__ == '__main__':
                     "corr_weight_calibration_preserve_total": bool(
                         cfg.CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL
                     ),
+                    "patch_cohort_gating": bool(cfg.PATCH_COHORT_GATING),
+                    "patch_cohort_gating_mode": str(
+                        cfg.PATCH_COHORT_GATING_MODE
+                    ),
+                    "patch_cohort_gating_warmup_updates": int(
+                        cfg.PATCH_COHORT_GATING_WARMUP_UPDATES
+                    ),
+                    "patch_cohort_gating_initial_scale": float(
+                        cfg.PATCH_COHORT_GATING_INITIAL_SCALE
+                    ),
+                    "patch_cohort_gating_start_frame": int(
+                        cfg.PATCH_COHORT_GATING_START_FRAME
+                    ),
                     "mechanism_trace_start": args.mechanism_trace_start,
                     "mechanism_trace_end": args.mechanism_trace_end,
                 },

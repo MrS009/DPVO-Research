@@ -34,6 +34,15 @@ _C.CORR_WEIGHT_CALIBRATION_START_FRAME = 0
 # Preserve the network's total BA confidence while redistributing it across edges.
 _C.CORR_WEIGHT_CALIBRATION_PRESERVE_TOTAL = False
 
+# Temporally limit the BA influence of newly created Patch cohorts. The learned
+# network outputs and Patch sampling remain unchanged; only the weights supplied
+# to BA are linearly promoted from INITIAL_SCALE to 1 over WARMUP_UPDATES.
+_C.PATCH_COHORT_GATING = False
+_C.PATCH_COHORT_GATING_MODE = "AGE_RAMP"
+_C.PATCH_COHORT_GATING_WARMUP_UPDATES = 3
+_C.PATCH_COHORT_GATING_INITIAL_SCALE = 0.25
+_C.PATCH_COHORT_GATING_START_FRAME = 0
+
 # Loop closure
 _C.LOOP_CLOSURE = False
 _C.BACKEND_THRESH = 64.0
