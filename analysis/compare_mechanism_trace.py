@@ -154,6 +154,100 @@ def validate_metadata(reference, comparison):
         )
 
 
+def _normalized_patch_schedule(metadata, label):
+    """Return validated ``(start_frame, seed)`` entries from trace metadata."""
+    raw_schedule = metadata.get("patch_seed_schedule")
+    if raw_schedule is None:
+        return None
+    if not isinstance(raw_schedule, list) or not raw_schedule:
+        raise ValueError(f"{label} Patch seed schedule must be a non-empty list")
+
+    schedule = []
+    for index, entry in enumerate(raw_schedule):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"{label} Patch seed schedule entry {index} must be an object"
+            )
+        try:
+            start_frame = int(entry["start_frame"])
+            seed = int(entry["seed"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Invalid {label} Patch seed schedule entry {index}: {entry!r}"
+            ) from error
+        schedule.append((start_frame, seed))
+
+    starts = [start for start, _ in schedule]
+    if starts[0] != 0:
+        raise ValueError(f"{label} Patch seed schedule must start at frame 0")
+    if any(start < 0 for start in starts):
+        raise ValueError(f"{label} Patch seed schedule frames must be non-negative")
+    if any(a >= b for a, b in zip(starts, starts[1:])):
+        raise ValueError(
+            f"{label} Patch seed schedule frames must be strictly increasing"
+        )
+    return schedule
+
+
+def _schedule_seed_at(schedule, frame):
+    seed = schedule[0][1]
+    for start_frame, candidate_seed in schedule[1:]:
+        if start_frame > frame:
+            break
+        seed = candidate_seed
+    return seed
+
+
+def resolve_switch_frame(reference, comparison, explicit_switch_frame=None):
+    """Resolve the first frame at which the compared Patch streams differ.
+
+    Older HYBRID_FIXED_RANDOM traces store one ``patch_switch_frame``. Newer
+    SCHEDULED_FIXED_RANDOM traces store piecewise seed schedules instead. An
+    explicit command-line value has priority and is useful for intentional
+    comparisons that do not change Patch seeds.
+    """
+    if explicit_switch_frame is not None:
+        if explicit_switch_frame < 0:
+            raise ValueError("--switch_frame must be non-negative")
+        return int(explicit_switch_frame), "command line"
+
+    reference_switch = reference.get("patch_switch_frame")
+    comparison_switch = comparison.get("patch_switch_frame")
+    if reference_switch is not None or comparison_switch is not None:
+        if reference_switch is None or comparison_switch is None:
+            raise ValueError(
+                "Only one trace defines patch_switch_frame; pass --switch_frame"
+            )
+        if int(reference_switch) != int(comparison_switch):
+            raise ValueError(
+                "Trace patch_switch_frame values differ; pass --switch_frame "
+                "to select the intended comparison boundary"
+            )
+        return int(reference_switch), "hybrid metadata"
+
+    reference_schedule = _normalized_patch_schedule(reference, "reference")
+    comparison_schedule = _normalized_patch_schedule(comparison, "comparison")
+    if reference_schedule is None or comparison_schedule is None:
+        raise ValueError(
+            "Unable to infer the Patch comparison boundary; pass --switch_frame"
+        )
+
+    change_points = sorted(
+        {start for start, _ in reference_schedule}
+        | {start for start, _ in comparison_schedule}
+    )
+    for frame in change_points:
+        if _schedule_seed_at(reference_schedule, frame) != _schedule_seed_at(
+            comparison_schedule, frame
+        ):
+            return frame, "scheduled Patch-stream divergence"
+
+    raise ValueError(
+        "Patch seed schedules never diverge; pass --switch_frame to select "
+        "the intended comparison boundary"
+    )
+
+
 def collector_files_unchanged(reference_commit, comparison_commit):
     """Check whether the code that produced trace tensors changed."""
     if not reference_commit or not comparison_commit:
@@ -871,6 +965,15 @@ def main():
     parser.add_argument("comparison_trace", help="Comparison mechanism-trace directory")
     parser.add_argument("--analysis_start", type=int, default=60)
     parser.add_argument("--analysis_end", type=int, default=108)
+    parser.add_argument(
+        "--switch_frame",
+        type=int,
+        default=None,
+        help=(
+            "Patch comparison boundary. If omitted, infer it from hybrid "
+            "metadata or the first divergence between Patch seed schedules."
+        ),
+    )
     parser.add_argument("--sustain", type=int, default=3)
     parser.add_argument(
         "--calibration_epsilon",
@@ -923,7 +1026,9 @@ def main():
             "PASS: trace commits differ, but DPVO data-collection files are identical."
         )
 
-    switch_frame = int(ref_meta["patch_switch_frame"])
+    switch_frame, switch_frame_source = resolve_switch_frame(
+        ref_meta, cmp_meta, args.switch_frame
+    )
     ref_edges_enriched = add_preregistered_edge_metrics(
         ref_edges, args.calibration_epsilon
     )
@@ -1071,6 +1176,7 @@ def main():
         "comparison_git_commit": cmp_meta.get("git_commit"),
         "collector_files_unchanged": collector_unchanged,
         "switch_frame": switch_frame,
+        "switch_frame_source": switch_frame_source,
         "first_pre_switch_patch_mismatch": patch_mismatch,
         "first_keyframe_decision_divergence": branch_frame,
         "requested_analysis_start": args.analysis_start,
@@ -1094,7 +1200,7 @@ def main():
 
     print(f"Reference: {ref_dir}")
     print(f"Comparison: {cmp_dir}")
-    print(f"Patch switch frame: {switch_frame}")
+    print(f"Patch switch frame: {switch_frame} ({switch_frame_source})")
     print(f"First pre-switch Patch mismatch: {patch_mismatch}")
     print(f"First keyframe-decision divergence: {branch_frame}")
     print(f"Causal ranking window: {switch_frame}-{causal_end}")
